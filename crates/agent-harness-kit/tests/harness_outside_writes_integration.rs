@@ -1,7 +1,5 @@
-//! `harness.outside_writes` (ADR-89 amendment of 2026-11-09): an edit-tool write
-//! into a linked worktree of the session's repository at an old commit that
-//! holds no gates, a fresh clone, and the `deny` mode with `allow_paths`. Real
-//! git repositories and the real binary. Needs `git`.
+//! A write into a linked worktree of the session's repository is judged by the
+//! session's configuration.
 
 mod common;
 

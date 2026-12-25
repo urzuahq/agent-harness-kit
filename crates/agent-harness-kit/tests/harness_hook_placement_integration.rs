@@ -1,9 +1,5 @@
-//! Where the hook looks when the engine gives no verdict. It must decide from
-//! the inputs the engine reads: every edited path placed as the engine places
-//! it (relative to the request's directory, links resolved) and every
-//! configuration that governs it, wherever the session started. Each row runs
-//! the real engine first and records its decision, then runs the hook with the
-//! engine crashing and asserts the hook is at least as strict.
+//! Where the hook looks when nothing gives it a verdict: at every configuration
+//! that governs the edit, wherever the session started.
 
 mod common;
 

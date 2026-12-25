@@ -1,11 +1,6 @@
-//! Harness hardening: a Bash edit of a protected
-//! path is reported, a commit made inside the same command is reported, an
-//! adapter failure fails closed where the configuration says deny, an edit
-//! from a cwd outside the repository is still judged, paths match case
-//! insensitively, an edit through a symlink is judged as its target, and
-//! `export`/`import` name their format. Real git repositories, the real
-//! binary and its hook command. Needs `git`, `sh`, and `python3`, which runs the
-//! stand-in engines that log each request.
+//! Harness hardening: an unreadable payload fails closed where the configuration
+//! says deny, an edit from a directory outside the repository is still judged,
+//! and an MCP write is judged by its path and content fields.
 
 mod common;
 

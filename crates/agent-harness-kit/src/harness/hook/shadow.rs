@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use super::claude_code::{anonymous, decision};
 use super::log;
-use super::urzua::{Fail, Urzua};
+use super::urzua::{self, Urzua};
 use super::{overridden, Hook};
 
 pub fn compare(file: &Path, payload: &[u8]) {
@@ -46,7 +46,7 @@ pub fn compare(file: &Path, payload: &[u8]) {
         "ms": millis(started),
     });
     let started = Instant::now();
-    let own = super::urzua::on_path().map(|path| {
+    let own = urzua::on_path().map(|path| {
         Urzua {
             path,
             deadline: hook.deadline(),
@@ -68,10 +68,4 @@ pub fn compare(file: &Path, payload: &[u8]) {
 
 fn millis(since: Instant) -> Value {
     json!((since.elapsed().as_secs_f64() * 10_000.0).round() / 10.0)
-}
-
-impl std::fmt::Debug for Fail {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("urzua gave no answer")
-    }
 }

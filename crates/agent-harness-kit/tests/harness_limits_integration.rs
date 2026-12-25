@@ -1,8 +1,5 @@
-//! `harness.limits` (ADR-101 amendment of 2026-11-15, SPEC-3): undeclared, every
-//! limit is the built-in value; a raised value takes effect in the engine, the
-//! installed hook entry and the translator; a value below a floor and an unknown
-//! key stop the load. Real git repositories, the real binary and translator.
-//! Needs `git`, `python3` and `sh`.
+//! `harness.limits`: a raised cap judges more of one call, and a call past it is
+//! still an edit that was not judged.
 
 mod common;
 

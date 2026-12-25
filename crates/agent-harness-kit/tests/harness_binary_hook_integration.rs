@@ -1,9 +1,4 @@
-//! The harness runs from the binary. An install writes
-//! no executable file and no hash; reformatting what it writes is not drift; a
-//! script or pinned entry an older bundle left is named with the steps that
-//! remove it; `status` says which registration is in effect; a hook registered
-//! twice judges a call once; a session rooted elsewhere is judged by the
-//! repository that holds the file. Real git repositories and the real binary.
+//! A session rooted elsewhere is judged by the repository that holds the file.
 
 mod common;
 
