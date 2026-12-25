@@ -70,6 +70,8 @@ on byte for byte:
   question tool instead;
 - an MCP call that is not one whole-file write, or is too large;
 - a file outside the session's repository, or a path with `..`;
+- any edit while `PATH` has an entry that is not absolute;
+- a call the kit finds no file in, such as an MCP tool that reads;
 - an edit the kit cannot work out, such as one whose old text is not in the file;
 - a payload, or a configuration, that cannot be read;
 - a repository with its own `harness.guardrails.protected-paths.judge`;
@@ -82,13 +84,14 @@ are still urzua's.
 
 | Case | What happens |
 |---|---|
-| No urzua on `PATH`, or it does not start | The edit goes ahead with a `not-run` report. CI still judges the change. |
-| The urzua found first has no `judge` command | The edit is refused, naming that urzua, its version and the version needed. |
-| `urzua judge` crashes or prints no verdict | urzua's own hook decides. |
+| No executable urzua on `PATH` | The edit goes ahead with a `not-run` report, as with urzua's own hook. CI still judges the change. |
+| The urzua found says it is older than 0.4.28 | The edit is refused, naming that urzua, its version and the version needed. |
+| `urzua describe` or `urzua judge` fails in any way | urzua's own hook decides. |
 | That hook gives no answer either | The configuration decides: refused unless every configuration that governs the edit surely lets an unjudged edit through (`on_unjudged`), else let through with a message. |
 | No answer before the deadline | The edit is refused. |
 
-The deadline is urzua's `harness.limits.hook_timeout_seconds` (120 seconds unless set) less 15.
+The deadline is urzua's `harness.limits.hook_timeout_seconds` (120 seconds unless set) less 15. SPEC-1
+lists every way an edit can go through without a verdict from urzua.
 
 ## Which route answered
 

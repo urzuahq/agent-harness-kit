@@ -52,6 +52,7 @@ fn finding(rel: &str, first: &Value, count: usize) -> Option<String> {
 
 fn acceptance(report: &Value, whole: &Whole<'_>) -> Option<String> {
     let rel = whole.rel.as_str();
+    let files = !whole.root.join(rel).exists();
     let mut groups: Vec<&str> = report["findings"]
         .as_array()?
         .iter()
@@ -59,12 +60,22 @@ fn acceptance(report: &Value, whole: &Whole<'_>) -> Option<String> {
         .collect();
     groups.sort_unstable();
     groups.dedup();
+    // The findings are of the record as it would be; the gate that refused may
+    // be one on the status it leaves, and then another group decides.
+    let message = report["harness_verdict"]["message"].as_str()?;
+    if !groups
+        .iter()
+        .any(|g| message.contains(&format!("by '{g}'")))
+    {
+        return None;
+    }
     let group = match groups[..] {
         [one] => one,
+        [first, second] if files => return Some(format!("urzua refused this edit: More than one decider group must approve filing {rel} with this status, '{first}' and '{second}'. File it with a status no group decides, or file it in a pull request that both groups approve.")),
         [first, second] => return Some(format!("urzua refused this edit: More than one decider group must approve this status change in {rel}, '{first}' and '{second}'. Leave the status as it is and make the change in a pull request that both groups approve.")),
         _ => return None,
     };
-    if !whole.root.join(rel).exists() {
+    if files {
         return Some(format!("urzua refused this edit: only a person in the group '{group}' may file {rel} with this status. File it with a status no group decides, or ask a person in the group '{group}' to file it outside the agent harness."));
     }
     let next = match &whole.edit.ask {

@@ -339,63 +339,67 @@ fn an_urzua_without_judge_is_refused_by_name_and_only_where_a_configuration_gove
 #[test]
 fn without_urzua_the_edit_goes_ahead_with_a_not_run_report() {
     let repo = Repo::plain();
-    let mut absent = repo.kit(&[]);
-    absent.env("PATH", "/usr/bin:/bin");
-    let broken = Repo::plain();
-    broken.script("urzua", "kill -9 $$");
-    for (repo, c, why) in [
-        (&repo, absent, "urzua is not on PATH"),
-        (&broken, broken.kit(&[]), "urzua was killed"),
-    ] {
-        let payload = repo.write(".claude/settings.json", "{}\n");
-        let (out, line) = repo.hook_as(c, payload.to_string().as_bytes());
-        assert_eq!(
-            (&line["route"], &line["why"]),
-            (&json!("kit"), &json!("urzua could not run")),
-            "{line}"
-        );
-        let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(
-            v.as_object().unwrap().len(),
-            1,
-            "no decision, so the edit goes ahead: {v}"
-        );
-        let report: Value = serde_json::from_str(v["systemMessage"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            (&report["status"], &report["error_kinds"]),
-            (&json!("not-run"), &json!(["environment"]))
-        );
-        assert!(report["error"].as_str().unwrap().contains(why), "{report}");
-    }
+    let mut c = repo.kit(&[]);
+    c.env("PATH", "/usr/bin:/bin");
+    let payload = repo.write(".claude/settings.json", "{}\n");
+    let (out, line) = repo.hook_as(c, payload.to_string().as_bytes());
+    assert_eq!(
+        (&line["route"], &line["why"]),
+        (&json!("kit"), &json!("urzua is not on PATH")),
+        "{line}"
+    );
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v.as_object().unwrap().len(),
+        1,
+        "no decision, so the edit goes ahead: {v}"
+    );
+    let report: Value = serde_json::from_str(v["systemMessage"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (&report["status"], &report["error_kinds"]),
+        (&json!("not-run"), &json!(["environment"]))
+    );
+    let error = report["error"].as_str().unwrap();
+    assert!(error.contains("urzua is not on PATH"), "{report}");
 }
 
 #[test]
 fn an_urzua_that_does_not_answer_before_the_deadline_refuses_the_edit() {
-    let repo = Repo::new(&config("", "  limits: {hook_timeout_seconds: 16}\n"));
-    for hangs_at in ["describe", "judge"] {
-        repo.script("urzua", &format!("[ \"$1\" = {hangs_at} ] && exec sleep 30\necho '{{\"commands\":[{{\"name\":\"judge\"}}]}}'"));
-        let started = std::time::Instant::now();
-        let (out, line) = repo.hook(&repo.write("notes.txt", "two\n"));
-        assert!(started.elapsed().as_secs() < 10, "{hangs_at}");
-        assert_eq!(line["why"], "the deadline passed", "{line}");
-        assert_eq!(refusal(&out), "urzua did not answer in time, so nobody judged this edit and it is refused. Try the edit again.");
-    }
+    let repo = Repo::new(&config("", "  limits: {hook_timeout_seconds: 120}\n"));
+    repo.script("urzua", "exec sleep 300");
+    let started = std::time::Instant::now();
+    let (out, line) = repo.hook(&repo.write("notes.txt", "two\n"));
+    let took = started.elapsed().as_secs();
+    assert!((105..115).contains(&took), "it took {took} seconds");
+    assert_eq!(line["why"], "the deadline passed", "{line}");
+    assert_eq!(refusal(&out), "urzua did not answer in time, so nobody judged this edit and it is refused. Try the edit again.");
 }
 
 #[test]
-fn a_tool_that_writes_nothing_starts_no_urzua() {
+fn only_a_tool_that_is_no_edit_and_no_mcp_tool_is_let_through_without_urzua() {
     let repo = Repo::plain();
+    let real = common::pinned_urzua().display().to_string();
+    let started = repo.root.join("started");
     repo.script(
         "urzua",
-        &format!("touch {}", repo.root.join("started").display()),
+        &format!("touch '{}'; exec '{real}' \"$@\"", started.display()),
     );
+    let (out, line) = repo.hook(&repo.call("Bash", json!({"command": "ls"})));
+    assert_eq!((out.as_str(), &line["route"]), ("", &json!("kit")));
+    assert!(!started.exists());
     for (tool, input) in [
-        ("Bash", json!({"command": "ls"})),
         ("mcp__fs__read_file", json!({"path": "/a"})),
+        ("mcp__x__ping", json!({})),
+        ("Write", json!({"content": "x"})),
+        ("Edit", json!("x")),
     ] {
-        assert_eq!(repo.hook(&repo.call(tool, input)).0, "");
+        let _ = std::fs::remove_file(&started);
+        let payload = repo.call(tool, input);
+        let (out, line) = repo.hook(&payload);
+        assert_eq!(line["route"], "urzua-harness", "{tool}: {line}");
+        assert_eq!(out, repo.own_hook(&payload), "{tool}");
+        assert!(started.exists(), "{tool}");
     }
-    assert!(!repo.root.join("started").exists());
 }
 
 /// A `bin/urzua` that is the released one but for `judge` and the hook, which
@@ -445,7 +449,11 @@ fn an_urzua_that_answers_describe_and_then_cannot_be_started_leaves_it_to_the_co
             "urzua",
             "chmod 000 \"$0\"; echo '{\"commands\":[{\"name\":\"judge\"}]}'",
         );
-        let (out, line) = repo.hook(&repo.write(ADR, &accepted()));
+        let mut c = repo.kit(&[]);
+        let bin = repo.root.join("bin");
+        c.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        let payload = repo.write(ADR, &accepted()).to_string();
+        let (out, line) = repo.hook_as(c, payload.as_bytes());
         assert_eq!(decided(&out), wanted, "{line}");
         assert!(out.contains("did NOT judge"), "{out}");
     }
@@ -528,7 +536,10 @@ fn a_relative_path_entry_names_one_urzua_for_every_step() {
         let mut payload = repo.write(ADR, &accepted());
         payload["cwd"] = json!(sub);
         let (out, line) = repo.hook_as(c, payload.to_string().as_bytes());
-        assert_eq!(line["route"], "judge", "planted: {plant}: {line}");
+        assert_eq!(
+            line["why"], "PATH has an entry that is not absolute",
+            "planted: {plant}: {line}"
+        );
         assert_eq!(decided(&out), "deny", "planted: {plant}: {out}");
     }
 }
@@ -538,11 +549,11 @@ fn fifo(at: &Path) {
     assert!(made.success());
 }
 
-/// Runs `c` with `payload`, and fails when it is still running after 20 seconds.
-fn within_20_seconds(mut c: Command, payload: &Value) -> Output {
+/// Runs `c` with `payload`, and fails when it outlives the host's 120 seconds.
+fn within_the_hosts_time(mut c: Command, payload: &Value) -> Output {
     let mut timed = Command::new("timeout");
     timed
-        .args(["-s", "KILL", "20"])
+        .args(["-s", "KILL", "120"])
         .arg(c.get_program())
         .args(c.get_args());
     for (k, v) in c.get_envs() {
@@ -558,22 +569,22 @@ fn within_20_seconds(mut c: Command, payload: &Value) -> Output {
 
 #[test]
 fn a_file_that_is_not_a_regular_one_never_holds_the_hook_up() {
-    let repo = Repo::new(&config("", "  limits: {hook_timeout_seconds: 16}\n"));
+    let repo = Repo::new(&config("", "  limits: {hook_timeout_seconds: 120}\n"));
     let log = repo.root.join("pipe");
     fifo(&log);
     let mut c = repo.kit(&[]);
     c.env("AGENT_HARNESS_KIT_LOG", &log);
     let gated = repo.write(ADR, &accepted());
-    assert_eq!(decided(&answered(within_20_seconds(c, &gated))), "deny");
+    assert_eq!(decided(&answered(within_the_hosts_time(c, &gated))), "deny");
     let shadow = repo.kit(&["--shadow", log.to_str().unwrap()]);
-    assert_eq!(answered(within_20_seconds(shadow, &gated)), "");
+    assert_eq!(answered(within_the_hosts_time(shadow, &gated)), "");
     // The edited file itself.
     fifo(&repo.dir().join("pipe"));
     let edit = repo.call(
         "Edit",
         json!({"file_path": repo.dir().join("pipe"), "old_string": "a", "new_string": "b"}),
     );
-    let out = answered(within_20_seconds(repo.kit(&[]), &edit));
+    let out = answered(within_the_hosts_time(repo.kit(&[]), &edit));
     assert_eq!(decided(&out), "deny", "{out}");
 }
 
@@ -616,7 +627,7 @@ fn nothing_is_written_to_a_pipe_someone_reads() {
     let mut c = repo.kit(&[]);
     c.env("AGENT_HARNESS_KIT_LOG", &log);
     assert_eq!(
-        decided(&answered(within_20_seconds(
+        decided(&answered(within_the_hosts_time(
             c,
             &repo.write(ADR, &accepted())
         ))),
@@ -660,6 +671,32 @@ fn a_refusal_names_both_groups_and_the_protected_file_a_link_reaches() {
         ),
     );
     assert_eq!(refusal(&out), "urzua refused this edit: only a person in the group 'maintainers' may file docs/adr/ADR-9-new.md with this status. File it with a status no group decides, or ask a person in the group 'maintainers' to file it outside the agent harness.");
+    let (out, _) = repo.hook(&repo.write(
+        "docs/adr/ADR-8-new.md",
+        &accepted().replace("ADR-1", "ADR-8"),
+    ));
+    assert_eq!(refusal(&out), "urzua refused this edit: More than one decider group must approve filing docs/adr/ADR-8-new.md with this status, 'leads' and 'maintainers'. File it with a status no group decides, or file it in a pull request that both groups approve.");
+    // One group for each status: the refusal names the group urzua names.
+    let each = both.replace(
+        "to: [Accepted, Rejected], by: maintainers",
+        "to: [Rejected], by: maintainers",
+    );
+    for (from, to) in [("Accepted", "Rejected"), ("Rejected", "Accepted")] {
+        let repo = Repo::new(&each);
+        let at = |status: &str| PROPOSED.replace("Proposed", status);
+        std::fs::write(repo.dir().join(ADR), at(from)).unwrap();
+        let payload = repo.write(ADR, &at(to));
+        let (ours, theirs) = (
+            refusal(&repo.hook(&payload).0),
+            refusal(&repo.own_hook(&payload)),
+        );
+        for group in ["maintainers", "leads"] {
+            assert!(
+                ours.contains(group) || !theirs.contains(group),
+                "{from} to {to}:\n{ours}\n{theirs}"
+            );
+        }
+    }
     let repo = Repo::plain();
     std::os::unix::fs::symlink("../.claude/settings.json", repo.dir().join("docs/link")).unwrap();
     let (out, line) = repo.hook(&repo.write("docs/link", "{}\n"));
@@ -752,10 +789,10 @@ fn shadow_line(repo: &Repo, payload: &Value) -> Value {
 #[test]
 fn a_shadow_logs_a_failure_of_the_kit_as_one_and_gives_urzua_its_own_time() {
     for (failure, wanted) in [
-        ("exec sleep 30", "the deadline passed"),
+        ("exec sleep 300", "the deadline passed"),
         ("kill -9 $PPID; exec sleep 5", "the kit was killed"),
     ] {
-        let repo = Repo::new(&config("", "  limits: {hook_timeout_seconds: 16}\n"));
+        let repo = Repo::new(&config("", "  limits: {hook_timeout_seconds: 120}\n"));
         stand_in(&repo, Some(failure), None);
         let line = shadow_line(&repo, &repo.write("notes.txt", "two\n"));
         assert_eq!(line["kit"]["failed"], wanted, "{line}");

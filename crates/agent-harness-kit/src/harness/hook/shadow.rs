@@ -32,14 +32,14 @@ const GRACE: Duration = Duration::from_secs(5);
 pub fn compare(file: &Path, payload: &[u8]) {
     let payload = anonymous(payload);
     let hook = guarded(|| Hook::new(&payload));
-    if hook.as_ref().is_some_and(Hook::writes_nothing) {
+    if hook.as_ref().is_some_and(Hook::names_no_file) {
         return;
     }
     let skipped = if overridden() {
         Some("an override is set")
     } else if hook.as_ref().is_some_and(Hook::path_judge) {
         Some("a protected-paths judge is configured")
-    } else if urzua::on_path("urzua").is_none() {
+    } else if Urzua::find(Instant::now()).is_none() {
         Some("urzua is not on PATH")
     } else {
         None
@@ -116,7 +116,7 @@ fn kit(file: &Path, payload: &[u8], deadline: Instant) -> Result<Kit, String> {
     let out = ran.map_err(|fail| match fail {
         Fail::TimedOut => "the kit did not end in time",
         Fail::Killed => "the kit was killed",
-        Fail::DidNotStart(_) => "the kit could not be started",
+        Fail::DidNotStart => "the kit could not be started",
     })?;
     let log: Value = serde_json::from_str(&log).unwrap_or_default();
     if log["failed"] == true {
@@ -132,11 +132,7 @@ fn kit(file: &Path, payload: &[u8], deadline: Instant) -> Result<Kit, String> {
 }
 
 fn own(payload: &[u8], deadline: Instant) -> Option<Vec<u8>> {
-    let urzua = Urzua {
-        path: urzua::on_path("urzua")?,
-        deadline,
-    };
-    let out = urzua.own_hook(payload).ok()?;
+    let out = Urzua::find(deadline)?.own_hook(payload).ok()?;
     (out.code == 0 && answers(&out.stdout)).then_some(out.stdout)
 }
 

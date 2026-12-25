@@ -20,16 +20,14 @@ use base64::Engine;
 use serde_json::{json, Value};
 
 use claude_code::{Call, Edit, Payload};
-use urzua::{Fail, Urzua};
+use urzua::{Fail, Kind, Urzua};
 
 pub use claude_code::PROJECT_ENV;
 pub const LOG_ENV: &str = "AGENT_HARNESS_KIT_LOG";
 pub const OVERRIDE_ENV: &str = "URZUA_HOOK_OVERRIDE";
 
-/// `harness.limits.hook_timeout_seconds` when the configuration sets none, and
-/// the most it may set.
+/// `harness.limits.hook_timeout_seconds` when the configuration sets none.
 const TIMEOUT: u64 = 120;
-const LONGEST_TIMEOUT: u64 = 600;
 /// What is left of the host's own timeout to print a refusal in: past it the
 /// host lets the edit through.
 const MARGIN: u64 = 15;
@@ -66,7 +64,8 @@ pub fn run() {
                 "route": answer.route, "why": answer.why, "failed": answer.failed,
                 "verdict": answer.verdict,
                 "decision": claude_code::decision(&answer.stdout), "record": answer.record,
-                "detail": answer.detail, "ms": started.elapsed().as_millis() as u64,
+                "detail": answer.detail,
+                "budget_s": hook.map(|h| h.budget.as_secs()), "ms": started.elapsed().as_millis() as u64,
             });
             log::append(Path::new(&file), "edit answered", line);
         }
@@ -134,9 +133,9 @@ fn failed(why: &'static str, stdout: String) -> Answer {
 
 struct Hook {
     payload: Payload,
-    project: Option<PathBuf>,
-    /// The payload's directory, else the project.
-    cwd: Option<String>,
+    /// The session's directories: its project, or the hook's own where the host
+    /// names none, and the payload's.
+    dirs: Vec<PathBuf>,
     /// How long the host lets the hook take, less the margin.
     budget: Duration,
     deadline: Instant,
@@ -146,21 +145,27 @@ impl Hook {
     fn new(payload: &[u8]) -> Hook {
         let started = Instant::now();
         let payload = claude_code::read(payload);
-        let project = place::project(started + Duration::from_secs(TIMEOUT - MARGIN));
-        let of_project = project.as_ref().map(|p| p.to_string_lossy().to_string());
-        let timeout = project
-            .as_deref()
-            .and_then(place::settings)
-            .and_then(|s| s.timeout)
-            .unwrap_or(TIMEOUT);
-        let budget = Duration::from_secs(timeout.min(LONGEST_TIMEOUT).saturating_sub(MARGIN));
+        let here = std::env::current_dir().unwrap_or_default();
+        let mut dirs = match place::project() {
+            place::Project::Named(d) => vec![d],
+            place::Project::Unnamed => vec![here.clone()],
+            place::Project::Ungoverned => Vec::new(),
+        };
+        let budget = budget(dirs.first().unwrap_or(&here), started);
+        dirs.extend(payload.cwd.iter().map(PathBuf::from));
         Hook {
-            cwd: payload.cwd.clone().or(of_project),
             payload,
-            project,
+            dirs,
             budget,
             deadline: started + budget,
         }
+    }
+
+    /// The directory a relative path is read from.
+    fn base(&self) -> PathBuf {
+        let last = self.dirs.last().cloned();
+        last.or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default()
     }
 
     fn tool(&self) -> Option<&str> {
@@ -183,12 +188,23 @@ impl Hook {
         matches!(self.payload.call, Call::Nothing)
     }
 
+    /// Whether the kit finds no file in the call, so there is no edit to log.
+    fn names_no_file(&self) -> bool {
+        match &self.payload.call {
+            Call::Nothing => true,
+            Call::Unplaced { paths, loud, .. } => paths.is_empty() && !loud,
+            Call::Whole(_) => false,
+        }
+    }
+
     fn path_judge(&self) -> bool {
-        place::path_judge(self.project.as_deref(), self.cwd.as_deref(), &self.paths())
+        place::path_judge(&self.dirs, &self.base(), &self.paths())
     }
 
     fn unjudged(&self) -> place::Unjudged {
-        place::unjudged(self.project.as_deref(), self.cwd.as_deref(), &self.paths())
+        let mut dirs = self.dirs.clone();
+        dirs.extend(std::env::current_dir());
+        place::unjudged(&dirs, &self.base(), &self.paths())
     }
 
     fn governed(&self) -> bool {
@@ -197,47 +213,47 @@ impl Hook {
 
     fn answer(&self, payload: &[u8]) -> Answer {
         if self.writes_nothing() {
-            return own("the call writes no file", String::new());
+            return own("the tool is not one that edits", String::new());
         }
-        self.ask_urzua(payload).unwrap_or_else(|fail| match fail {
-            Fail::TimedOut => failed(
+        let Some(urzua) = Urzua::find(self.deadline) else {
+            return self.absent();
+        };
+        self.ask_urzua(&urzua, payload).unwrap_or_else(|_| {
+            failed(
                 "the deadline passed",
                 claude_code::deny("urzua did not answer in time, so nobody judged this edit and it is refused. Try the edit again."),
-            ),
-            Fail::DidNotStart(why) => self.not_run(&why),
-            Fail::Killed => self.not_run("urzua was killed"),
+            )
         })
     }
 
-    /// Nothing could judge the edit: it goes ahead with a report (urzua
+    /// There is no urzua to run: the edit goes ahead with a report (urzua
     /// ADR-114), and says nothing where no configuration governs it.
-    fn not_run(&self, why: &str) -> Answer {
+    fn absent(&self) -> Answer {
         if !self.governed() {
             return own("no configuration governs the edit", String::new());
         }
-        let report = crate::cli::not_run("environment", &format!("urzua harness: the editor hook could NOT run ({why}), so this edit was NOT judged and goes ahead; CI will judge the change. Install or upgrade urzua, then run: urzua harness status"));
+        let report = crate::cli::not_run("environment", "urzua harness: the editor hook could NOT run (urzua is not on PATH), so this edit was NOT judged and goes ahead; CI will judge the change. Install or upgrade urzua, then run: urzua harness status");
         failed(
-            "urzua could not run",
+            "urzua is not on PATH",
             claude_code::system_message(&report.to_string()),
         )
     }
 
-    fn ask_urzua(&self, payload: &[u8]) -> Result<Answer, Fail> {
-        let path = urzua::on_path("urzua")
-            .ok_or_else(|| Fail::DidNotStart("urzua is not on PATH".to_string()))?;
-        let urzua = Urzua {
-            path,
-            deadline: self.deadline,
-        };
-        if let Some(version) = urzua.too_old()? {
-            return Ok(self.too_old(&urzua.path, &version));
-        }
+    /// The answer of `judge` or of urzua's own hook. Whatever fails before that
+    /// hook, the hook is asked; the one error is a deadline that passed.
+    fn ask_urzua(&self, urzua: &Urzua, payload: &[u8]) -> Result<Answer, PastDeadline> {
         let why = match self.whole_file() {
-            Ok(whole) => match self.judged(&urzua, whole)? {
-                Ok(answer) => return Ok(answer),
-                Err(why) => why,
+            Err(why) if self.names_no_file() => why,
+            whole => match urzua.kind() {
+                Err(_) => return Err(PastDeadline),
+                Ok(Kind::TooOld(version)) => return Ok(self.too_old(urzua.path(), &version)),
+                Ok(Kind::Unknown) => "urzua describe did not say what it can do",
+                Ok(Kind::Judges) => match whole.map(|w| self.judged(urzua, w)) {
+                    Ok(Ok(answer)) => return Ok(answer),
+                    Ok(Err(NoAnswer::PastDeadline)) => return Err(PastDeadline),
+                    Ok(Err(NoAnswer::Because(why))) | Err(why) => why,
+                },
             },
-            Err(why) => why,
         };
         match urzua.own_hook(payload) {
             Ok(out) if out.code == 0 && answers(&out.stdout) => Ok(Answer {
@@ -245,18 +261,22 @@ impl Hook {
                 stdout: out.stdout,
                 ..own(why, String::new())
             }),
-            Err(Fail::TimedOut) => Err(Fail::TimedOut),
+            Err(Fail::TimedOut) => Err(PastDeadline),
             _ => Ok(self.no_verdict()),
         }
     }
 
-    /// urzua started, and neither `judge` nor its own hook gave a verdict: the
-    /// configuration decides, as in urzua's hook when its engine is dead.
+    /// There is an urzua, and neither `judge` nor its own hook gave a verdict: the
+    /// configuration decides, as in urzua's hook when its engine is dead. A call
+    /// that names no file is then silent there, and here.
     fn no_verdict(&self) -> Answer {
+        if self.names_no_file() {
+            return failed("urzua gave no verdict", String::new());
+        }
         let loud = !matches!(self.payload.call, Call::Unplaced { loud: false, .. });
         let stdout = match self.unjudged() {
             place::Unjudged::Closed => claude_code::deny("urzua did NOT judge this edit, and the configuration does not surely let an unjudged edit through. Try the edit again, and ask a person to make it outside the agent harness if it fails twice."),
-            place::Unjudged::Open if loud => claude_code::note("urzua harness: urzua did NOT judge this edit (it started and gave no verdict). The configuration lets it through; run 'urzua check' before committing, and `urzua harness status`."),
+            place::Unjudged::Open if loud => claude_code::note("urzua harness: urzua did NOT judge this edit (it gave no verdict). The configuration lets it through; run 'urzua check' before committing, and `urzua harness status`."),
             _ => String::new(),
         };
         failed("urzua gave no verdict", stdout)
@@ -289,7 +309,10 @@ impl Hook {
         if place::git_is_steered() {
             return Err("the environment points git at a repository");
         }
-        let root = place::session_root(self.project.as_deref(), self.cwd.as_deref(), self.deadline)
+        if !urzua::path_is_absolute() {
+            return Err("PATH has an entry that is not absolute");
+        }
+        let root = place::session_root(&self.dirs, self.deadline)
             .ok_or("the session is not in one governed repository")?;
         let rel = place::inside(&root, &edit.path)
             .ok_or("the file is not written plainly inside the session's repository")?;
@@ -305,33 +328,45 @@ impl Hook {
         })
     }
 
-    /// The host's answer from `urzua judge`, or why there is none. Only the
-    /// deadline ends the hook here: any other failure is urzua's hook's to answer.
-    fn judged(
-        &self,
-        urzua: &Urzua,
-        whole: Whole<'_>,
-    ) -> Result<Result<Answer, &'static str>, Fail> {
+    /// The host's answer from `urzua judge`, or why there is none.
+    fn judged(&self, urzua: &Urzua, whole: Whole<'_>) -> Result<Answer, NoAnswer> {
         let report = match urzua.judge(&whole.query(), &whole.root) {
             Ok(Some(report)) => report,
-            Ok(None) => return Ok(Err("urzua judge did not judge it")),
-            Err(Fail::DidNotStart(_) | Fail::Killed) => {
-                return Ok(Err("urzua judge did not finish"))
-            }
-            Err(Fail::TimedOut) => return Err(Fail::TimedOut),
+            Ok(None) => return Err(NoAnswer::Because("urzua judge did not judge it")),
+            Err(Fail::TimedOut) => return Err(NoAnswer::PastDeadline),
+            Err(_) => return Err(NoAnswer::Because("urzua judge did not finish")),
         };
-        Ok(whole.answer(&report).map(|stdout| {
-            let verdict = &report["harness_verdict"];
-            let text = |key: &str| verdict[key].as_str().map(str::to_string);
-            Answer {
-                route: "judge",
-                verdict: text("verdict"),
-                record: report["examined"]["records"].as_u64().map(|n| n > 0),
-                detail: text("message").filter(|m| !m.is_empty()),
-                ..own("one whole file in the session's repository", stdout)
-            }
-        }))
+        let stdout = whole.answer(&report).map_err(NoAnswer::Because)?;
+        let verdict = &report["harness_verdict"];
+        let text = |key: &str| verdict[key].as_str().map(str::to_string);
+        Ok(Answer {
+            route: "judge",
+            verdict: text("verdict"),
+            record: report["examined"]["records"].as_u64().map(|n| n > 0),
+            detail: text("message").filter(|m| !m.is_empty()),
+            ..own("one whole file in the session's repository", stdout)
+        })
     }
+}
+
+struct PastDeadline;
+
+/// Why `judge` gave the host no answer.
+enum NoAnswer {
+    PastDeadline,
+    Because(&'static str),
+}
+
+/// The hook's time for the session of `dir`: urzua's own reading of
+/// `harness.limits.hook_timeout_seconds`, less the margin. It uses its default
+/// for a value or a configuration it does not accept, so it is asked, and only
+/// where the configuration names the setting.
+fn budget(dir: &Path, started: Instant) -> Duration {
+    let default = Duration::from_secs(TIMEOUT - MARGIN);
+    let named = dir.ancestors().any(place::names_a_timeout);
+    let urzua = Urzua::find(started + default).filter(|_| named);
+    let read = urzua.and_then(|u| u.hook_timeout(dir));
+    read.map_or(default, |s| Duration::from_secs(s.saturating_sub(MARGIN)))
 }
 
 /// Whether a hook's stdout is one: nothing, or one JSON object.

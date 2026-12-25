@@ -31,7 +31,8 @@ const ASKING_MODE: &str = "default";
 
 /// What one hook call asks to write.
 pub enum Call {
-    /// Nothing: a tool that writes no file.
+    /// Nothing: a tool that is neither one of the host's edit tools nor an MCP
+    /// tool, for which urzua installs no edit hook.
     Nothing,
     /// Something that is not one whole file: `why`, which quotes nothing of the
     /// call, and the files it may name. `loud` is false for a call that only
@@ -89,7 +90,7 @@ pub fn read(payload: &[u8]) -> Payload {
             Some(J::Str(d)) if usable_dir(d) => Some(d.clone()),
             _ => None,
         },
-        call: tool.map_or(Call::Nothing, |t| call(&payload, t)),
+        call: tool.map_or_else(no_file, |t| call(&payload, t)),
     }
 }
 
@@ -114,20 +115,33 @@ fn unplaced(why: &'static str, paths: Vec<String>) -> Call {
     }
 }
 
+/// A call of an edit tool or an MCP tool in which the kit finds no file.
+fn no_file() -> Call {
+    Call::Unplaced {
+        why: "the call names no file to write",
+        paths: Vec::new(),
+        loud: false,
+    }
+}
+
 /// A tool input of the wrong shape: it says nothing reliable about the file, so
 /// none is named, and the session's configuration alone decides.
 const MALFORMED: &str = "the tool input is malformed";
 
 fn call(payload: &J, tool: &str) -> Call {
+    let mcp = tool.starts_with("mcp__");
+    if !mcp && !EDIT_TOOLS.contains(&tool) {
+        return Call::Nothing;
+    }
     let empty = J::Obj(Vec::new());
     let inp = match payload.get("tool_input") {
         Some(v) if truthy(Some(v)) => v,
         _ => &empty,
     };
     if !matches!(inp, J::Obj(_)) {
-        return Call::Nothing;
+        return no_file();
     }
-    if tool.starts_with("mcp__") {
+    if mcp {
         return mcp_call(tool, inp);
     }
     let key = if tool == "NotebookEdit" {
@@ -147,8 +161,8 @@ fn call(payload: &J, tool: &str) -> Call {
             );
         }
     }
-    if !EDIT_TOOLS.contains(&tool) || !truthy(raw) {
-        return Call::Nothing;
+    if !truthy(raw) {
+        return no_file();
     }
     let Some(J::Str(path)) = raw else {
         return unplaced(MALFORMED, Vec::new());
@@ -169,7 +183,7 @@ fn call(payload: &J, tool: &str) -> Call {
 
 fn mcp_call(tool: &str, inp: &J) -> Call {
     let Some(t) = mcp::write(tool, inp) else {
-        return Call::Nothing;
+        return no_file();
     };
     match &t.items[..] {
         [(path, content)] if t.rest.is_empty() && !t.deep => Call::Whole(Box::new(Edit {

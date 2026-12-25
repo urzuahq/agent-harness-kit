@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use yaml_serde::Value;
 
-use super::urzua::{on_path, run};
+use super::urzua::run;
 
 const CONFIG: &str = ".urzua/config.yaml";
 
@@ -30,53 +30,46 @@ pub fn git_is_steered() -> bool {
     STEERING.iter().any(|v| std::env::var_os(v).is_some())
 }
 
-fn git_toplevel(dir: &Path, deadline: Instant) -> Option<PathBuf> {
-    let mut git = Command::new(on_path("git")?);
-    for v in STEERING {
-        git.env_remove(v);
-    }
+/// The repository of `dir`, as `urzua judge` finds it (the nearest directory at
+/// or above with a `.git`) and as git does, which urzua's gates ask. `None` when
+/// the two differ.
+fn repository(dir: &Path, deadline: Instant) -> Option<PathBuf> {
+    let dir = dir.canonicalize().ok()?;
+    let nearest = dir.ancestors().find(|d| d.join(".git").exists())?;
+    let mut git = Command::new("git");
     git.args(["-c", "safe.directory=*", "rev-parse", "--show-toplevel"])
-        .current_dir(dir);
+        .current_dir(&dir);
     let out = run(&mut git, b"", deadline).ok()?;
     let top = String::from_utf8(out.stdout).ok()?;
-    let top = top.trim_end_matches('\n');
-    (out.code == 0 && !top.is_empty()).then(|| PathBuf::from(top))
+    let same = out.code == 0 && Path::new(top.trim_end_matches('\n')) == nearest;
+    same.then(|| nearest.to_path_buf())
 }
 
-/// The session's project, when it holds a configuration: the one the host
-/// names, whose word is taken over the payload's, which moves with every `cd`;
-/// else the nearest repository with a configuration at or above this process.
-pub fn project(deadline: Instant) -> Option<PathBuf> {
-    let governed = |d: &Path| d.join(CONFIG).is_file();
-    if let Some(named) = std::env::var_os(super::PROJECT_ENV).filter(|v| !v.is_empty()) {
-        return std::path::absolute(named).ok().filter(|d| governed(d));
-    }
-    let here = std::env::current_dir().ok()?;
-    let mut dir = here.clone();
-    while let Some(top) = git_toplevel(&dir, deadline) {
-        if governed(&top) {
-            return Some(top);
-        }
-        match top.parent() {
-            Some(p) => dir = p.to_path_buf(),
-            None => break,
-        }
-    }
-    governed(&here).then_some(here)
+/// The project the host names for the session, when it holds a configuration.
+/// `Unnamed` leaves it to the directory the hook runs in.
+pub enum Project {
+    Named(PathBuf),
+    Ungoverned,
+    Unnamed,
 }
 
-/// The one repository the session works in: the project's and the current
-/// directory's, when they are the same and hold a configuration.
-pub fn session_root(
-    project: Option<&Path>,
-    cwd: Option<&str>,
-    deadline: Instant,
-) -> Option<PathBuf> {
-    let dirs: Vec<&Path> = project.into_iter().chain(cwd.map(Path::new)).collect();
-    let root = git_toplevel(dirs.first()?, deadline)?;
+pub fn project() -> Project {
+    let Some(named) = std::env::var_os(super::PROJECT_ENV).filter(|v| !v.is_empty()) else {
+        return Project::Unnamed;
+    };
+    match std::path::absolute(named) {
+        Ok(d) if d.join(CONFIG).is_file() => Project::Named(d),
+        _ => Project::Ungoverned,
+    }
+}
+
+/// The one repository the session works in, when every directory it names is in
+/// it and it holds a configuration.
+pub fn session_root(dirs: &[PathBuf], deadline: Instant) -> Option<PathBuf> {
+    let root = repository(dirs.first()?, deadline)?;
     let same = dirs[1..]
         .iter()
-        .all(|d| d == &dirs[0] || git_toplevel(d, deadline).as_ref() == Some(&root));
+        .all(|d| d == &dirs[0] || repository(d, deadline).as_ref() == Some(&root));
     (same && root.join(CONFIG).is_file()).then_some(root)
 }
 
@@ -131,33 +124,39 @@ fn follow(abs: &Path) -> Option<PathBuf> {
 /// As many links as a kernel follows before it calls the path a loop.
 const LINKS: usize = 40;
 
-/// Every configuration that governs an edit of `paths`: the nearest one at or
-/// above each of the session's directories, and each one at or above a file, as
-/// written and with its links followed. `None` when a path leads nowhere.
-pub fn configurations(
-    project: Option<&Path>,
-    cwd: Option<&str>,
-    paths: &[&str],
-) -> Option<Vec<PathBuf>> {
-    let here = std::env::current_dir().unwrap_or_default();
-    let base = cwd.map_or(here, PathBuf::from);
-    let above = |dir: &Path| -> Vec<PathBuf> {
-        dir.ancestors()
-            .map(|d| d.join(CONFIG))
-            .filter(|c| c.exists())
-            .collect()
-    };
-    let mut found: Vec<PathBuf> = [Some(base.as_path()), project]
-        .into_iter()
-        .flatten()
-        .filter_map(|d| above(d).into_iter().next())
-        .collect();
+/// Every configuration that may govern an edit of `paths`: each one at or above
+/// one of the session's directories or a file, as written and with its links
+/// followed. urzua reads fewer of them, the nearest for each directory, which
+/// takes git to know; one more can only refuse more. `None` when a path leads
+/// nowhere.
+pub fn configurations(dirs: &[PathBuf], base: &Path, paths: &[&str]) -> Option<Vec<PathBuf>> {
+    let mut starts: Vec<PathBuf> = dirs.to_vec();
     for p in paths {
         let written = base.join(p);
-        found.extend(above(&follow(&written)?));
-        found.extend(above(&written));
+        starts.push(follow(&written)?);
+        starts.push(written);
     }
+    for d in dirs {
+        starts.push(follow(d)?);
+    }
+    let mut found: Vec<PathBuf> = starts
+        .iter()
+        .flat_map(|s| s.ancestors())
+        .map(|d| d.join(CONFIG))
+        .filter(|c| is_there(c))
+        .collect();
+    found.sort_unstable();
+    found.dedup();
     Some(found)
+}
+
+/// Whether anything has this name, one the user may not look at included.
+fn is_there(config: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match config.symlink_metadata() {
+        Ok(_) => true,
+        Err(e) => !matches!(e.kind(), NotFound | NotADirectory),
+    }
 }
 
 /// What becomes of an edit nothing judged.
@@ -170,8 +169,8 @@ pub enum Unjudged {
     Closed,
 }
 
-pub fn unjudged(project: Option<&Path>, cwd: Option<&str>, paths: &[&str]) -> Unjudged {
-    match configurations(project, cwd, paths) {
+pub fn unjudged(dirs: &[PathBuf], base: &Path, paths: &[&str]) -> Unjudged {
+    match configurations(dirs, base, paths) {
         Some(found) if found.is_empty() => Unjudged::NotGoverned,
         Some(found)
             if found
@@ -184,9 +183,25 @@ pub fn unjudged(project: Option<&Path>, cwd: Option<&str>, paths: &[&str]) -> Un
     }
 }
 
+/// The configuration as plain YAML, read with the library urzua reads it with.
+/// `None` when it cannot be read, does not parse, or uses a tag or a merge key
+/// (`<<`), which can give a key another meaning than the one it is read with
+/// here.
 fn parsed(config: &Path) -> Option<Value> {
     let text = super::file::read(config)?;
-    yaml_serde::from_str(text.trim_start_matches('\u{feff}')).ok()
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    yaml_serde::from_str(text).ok().filter(plain)
+}
+
+fn plain(v: &Value) -> bool {
+    match v {
+        Value::Tagged(_) => false,
+        Value::Mapping(m) => m
+            .iter()
+            .all(|(k, v)| k.as_str() != Some("<<") && plain(k) && plain(v)),
+        Value::Sequence(s) => s.iter().all(plain),
+        _ => true,
+    }
 }
 
 /// A configuration lets an unjudged edit through only when `acceptance` is not
@@ -226,51 +241,46 @@ fn open(doc: &Value) -> bool {
     rule("acceptance", false) && rule("protected-paths", true) && rule("editor-hook", true)
 }
 
-/// Whether a configuration that governs the edit sets a protected-paths judge.
-pub fn path_judge(project: Option<&Path>, cwd: Option<&str>, paths: &[&str]) -> bool {
-    configurations(project, cwd, paths)
-        .unwrap_or_default()
-        .iter()
-        .any(|c| parsed(c).is_some_and(|doc| sets_judge(&doc)))
+/// Whether a configuration that governs the edit sets a protected-paths judge,
+/// or may, being one the kit cannot read.
+pub fn path_judge(dirs: &[PathBuf], base: &Path, paths: &[&str]) -> bool {
+    configurations(dirs, base, paths).is_none_or(|found| {
+        found
+            .iter()
+            .any(|c| parsed(c).is_none_or(|doc| sets_judge(&doc)))
+    })
+}
+
+fn at<'a>(doc: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().try_fold(doc, |v, k| v.get(*k))
 }
 
 fn sets_judge(doc: &Value) -> bool {
-    doc.get("harness")
-        .is_some_and(|h| has_key(h, &["judge", "<<"]))
+    at(doc, &["harness", "guardrails", "protected-paths", "judge"]).is_some()
 }
 
-/// What the configuration says that the kit has to know.
+/// Whether the configuration may set the hook another time than the default.
+/// urzua is asked what it makes of it.
+pub fn names_a_timeout(root: &Path) -> bool {
+    super::file::read(&root.join(CONFIG)).is_some_and(|t| t.contains("hook_timeout_seconds"))
+}
+
+/// What the configuration says that decides how an edit is judged.
 pub struct Settings {
-    /// `harness.limits.hook_timeout_seconds`.
-    pub timeout: Option<u64>,
     /// `harness.guardrails.protected-paths.judge` is set.
     pub path_judge: bool,
     /// `harness.guardrails.acceptance.in_session` is `ask`.
     pub asks: bool,
 }
 
-/// `None` when the file cannot be read or is not YAML.
+/// `None` when the configuration is not plain YAML that can be read.
 pub fn settings(root: &Path) -> Option<Settings> {
     let doc = parsed(&root.join(CONFIG))?;
-    let at = |keys: &[&str]| keys.iter().try_fold(&doc, |v, k| v.get(*k));
+    let in_session = at(&doc, &["harness", "guardrails", "acceptance", "in_session"]);
     Some(Settings {
-        timeout: at(&["harness", "limits", "hook_timeout_seconds"]).and_then(Value::as_u64),
         path_judge: sets_judge(&doc),
-        asks: at(&["harness", "guardrails", "acceptance", "in_session"]).and_then(Value::as_str)
-            == Some("ask"),
+        asks: in_session.and_then(Value::as_str) == Some("ask"),
     })
-}
-
-/// Whether any mapping under `v` has one of `keys`. A merge key (`<<`) can
-/// bring in a judge under another name, so it counts as one.
-fn has_key(v: &Value, keys: &[&str]) -> bool {
-    match v {
-        Value::Mapping(m) => m
-            .iter()
-            .any(|(k, v)| k.as_str().is_some_and(|k| keys.contains(&k)) || has_key(v, keys)),
-        Value::Sequence(s) => s.iter().any(|v| has_key(v, keys)),
-        _ => false,
-    }
 }
 
 #[cfg(test)]
