@@ -1,26 +1,10 @@
 //! Text helpers of the adapter: how it reads whitespace, lines, words, URLs
-//! and paths in a payload and in the configuration.
+//! and paths in a payload.
 
 /// Whitespace as the adapter reads it: Unicode whitespace and the four
 /// separator controls (U+001C to U+001F).
-pub fn is_blank(c: char) -> bool {
+fn is_blank(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
-}
-
-/// The reason inside a translator message, without its own prefix and closing
-/// advice: the engine words the refusal or notice around it.
-pub fn reason_of(message: &str) -> String {
-    for head in [
-        "urzua harness: urzua did NOT judge this edit (",
-        "urzua harness: urzua did NOT judge this call (",
-    ] {
-        if let Some(rest) = message.strip_prefix(head) {
-            if let Some(end) = rest.find("). It is allowed ") {
-                return rest[..end].to_string();
-            }
-        }
-    }
-    message.to_string()
 }
 
 /// `[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+`, lowercased.
@@ -133,6 +117,41 @@ fn starts_with_url_scheme(value: &str) -> bool {
     rest[scheme_len..].starts_with("://")
 }
 
+/// A path normalised lexically: `.` and repeated slashes dropped, `..` taken
+/// back where it can be (never above an absolute root), exactly two leading
+/// slashes kept.
+fn normpath(path: &str) -> String {
+    if path.is_empty() {
+        return ".".to_string();
+    }
+    let lead = path.chars().take_while(|c| *c == '/').count();
+    let prefix = match lead {
+        0 => "",
+        2 => "//",
+        _ => "/",
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in path.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|l| *l != "..") {
+                    parts.pop();
+                } else if prefix.is_empty() {
+                    parts.push("..");
+                }
+            }
+            c => parts.push(c),
+        }
+    }
+    let joined = format!("{prefix}{}", parts.join("/"));
+    if joined.is_empty() {
+        ".".to_string()
+    } else {
+        joined
+    }
+}
+
 /// What a string names as a file, as (path, extras): `path` is the value a
 /// server would use once it trims surrounding whitespace and cuts a C string
 /// at a NUL, or `None`; `extras` are the other readings, looked at only for a
@@ -164,7 +183,7 @@ pub fn as_paths(value: &str, max_path: usize) -> (Option<String>, Vec<String>) {
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("file:"))
     {
-        extras.push(super::super::normpath(&value));
+        extras.push(normpath(&value));
         value = unquote(&url_path(&value));
         if value.is_empty() {
             return (None, Vec::new());
@@ -173,10 +192,10 @@ pub fn as_paths(value: &str, max_path: usize) -> (Option<String>, Vec<String>) {
         return (None, Vec::new());
     }
     if let Some(home) = home_expanded(&value) {
-        extras.push(super::super::normpath(&value));
+        extras.push(normpath(&value));
         value = home;
     }
-    let normal = super::super::normpath(&value);
+    let normal = normpath(&value);
     if value.chars().count() > max_path {
         extras.push(value);
         let keep = (normal.chars().count() <= max_path).then_some(normal);
@@ -191,6 +210,23 @@ pub fn as_paths(value: &str, max_path: usize) -> (Option<String>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_is_normalised_lexically() {
+        for (i, o) in [
+            ("", "."),
+            ("/", "/"),
+            ("//", "//"),
+            ("///a", "/a"),
+            ("a/./b/../c", "a/c"),
+            ("../a", "../a"),
+            ("/../a", "/a"),
+            ("a/..", "."),
+            ("//a//b/", "//a/b"),
+        ] {
+            assert_eq!(normpath(i), o, "{i}");
+        }
+    }
 
     #[test]
     fn words_split_at_case_changes_and_digits() {
