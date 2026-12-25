@@ -67,8 +67,8 @@ runs**, and when that gives no answer either, the configuration decides.
    and then `sh`: the second when the first gave no answer, and both where the direct way was not open,
    the stricter answer standing. Known gap: when the payload carries a `tool_use_id`, as Claude Code's
    does, the first urzua claims the call and the second repeats its answer, so the two are not
-   independent. It matters only where `PATH` needs a shell to read it (a literal `~`), the host's shell
-   reads it differently from `bash`, and another urzua lies in the place only `bash` finds.
+   independent. It matters only where `bash` and the host's shell find different urzuas: a literal `~` in
+   `PATH`, or `BASH_ENV` or an exported shell function that changes what `bash` runs.
 5. **No verdict at all**: when urzua is there and that command got no answer from it, the configuration
    decides, by the rule of urzua's hook when its engine is dead. Every `.urzua/config.yaml` at or above
    the session's directories and the file, as written and with links followed, is read. The edit goes
@@ -187,7 +187,7 @@ What the kit reads of its surroundings, and how urzua's hook reads the same:
 | Read | The same as urzua's hook? |
 |---|---|
 | `PATH`, for urzua | Only when plain (section 3, step 2); otherwise a shell reads it. |
-| `CLAUDE_PROJECT_DIR` | Unset or empty, the kit takes the hook's directory where urzua takes the nearest governed repository; `judge` is asked only when those are one repository. One with no configuration is ignored by both. With `..` or not UTF-8 it may not be, and the edit is relayed. |
+| `CLAUDE_PROJECT_DIR` | Unset or empty, the kit takes the hook's directory where urzua takes the nearest governed repository; `judge` is asked only when those are one repository. One that names a directory with no configuration above it does not count for either: the kit then takes the hook's directory. With `..` or not UTF-8 it may not be, and the edit is relayed. |
 | The hook's directory, and the payload's `cwd` | All must be in the one repository; otherwise relayed. A `cwd` that cannot be entered is replaced by the project, as there. |
 | `HOME` | `~` in an MCP path is expanded only to name files to relay. A relative one is relayed. |
 | `GIT_*` | Not read, only looked for; any that may matter is relayed. The kit does not run git. |
