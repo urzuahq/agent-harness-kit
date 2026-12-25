@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use yaml_serde::Value;
 
-use super::urzua::run;
+use super::urzua::{on_path, run};
 
 const CONFIG: &str = ".urzua/config.yaml";
 
@@ -31,7 +31,7 @@ pub fn git_is_steered() -> bool {
 }
 
 fn git_toplevel(dir: &Path, deadline: Instant) -> Option<PathBuf> {
-    let mut git = Command::new("git");
+    let mut git = Command::new(on_path("git")?);
     for v in STEERING {
         git.env_remove(v);
     }

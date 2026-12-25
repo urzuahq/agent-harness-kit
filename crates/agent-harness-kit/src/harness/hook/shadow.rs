@@ -39,7 +39,7 @@ pub fn compare(file: &Path, payload: &[u8]) {
         Some("an override is set")
     } else if hook.as_ref().is_some_and(Hook::path_judge) {
         Some("a protected-paths judge is configured")
-    } else if urzua::on_path().is_none() {
+    } else if urzua::on_path("urzua").is_none() {
         Some("urzua is not on PATH")
     } else {
         None
@@ -133,7 +133,7 @@ fn kit(file: &Path, payload: &[u8], deadline: Instant) -> Result<Kit, String> {
 
 fn own(payload: &[u8], deadline: Instant) -> Option<Vec<u8>> {
     let urzua = Urzua {
-        path: urzua::on_path()?,
+        path: urzua::on_path("urzua")?,
         deadline,
     };
     let out = urzua.own_hook(payload).ok()?;

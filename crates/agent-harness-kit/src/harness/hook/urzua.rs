@@ -25,12 +25,12 @@ pub struct Output {
     pub stdout: Vec<u8>,
 }
 
-/// The `urzua` a shell would run here, as an absolute path: an entry of `PATH`
-/// may be relative, and the kit runs urzua in more than one directory.
-pub fn on_path() -> Option<PathBuf> {
+/// The `program` a shell would run here, as an absolute path: an entry of `PATH`
+/// may be relative, and the kit runs programs in more than one directory.
+pub fn on_path(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
-        .filter_map(|dir| std::path::absolute(dir.join("urzua")).ok())
+        .filter_map(|dir| std::path::absolute(dir.join(program)).ok())
         .find(|p| {
             std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })

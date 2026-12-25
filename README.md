@@ -39,7 +39,7 @@ Then add this to the untracked `.claude/settings.local.json` of a repository tha
           {
             "type": "command",
             "command": "agent-harness-kit hook claude-code edit --shadow \"$HOME/.agent-harness-kit-shadow.jsonl\"",
-            "timeout": 120
+            "timeout": 240
           }
         ]
       }
@@ -52,7 +52,13 @@ With `--shadow` the kit decides nothing. urzua's installed hook still decides, a
 one line to the file: the kit's answer, urzua's answer, whether they are equal, and how long each
 took. Without `--shadow` the kit's answer counts.
 
-Both answers are taken for each line, so an edit of a record waits longer while the shadow runs.
+Each side has the whole time of the hook to itself, so the host's timeout is twice the hook's: 240
+seconds, or twice your `harness.limits.hook_timeout_seconds`. An edit of a record waits longer while
+the shadow runs.
+
+A kit that runs out of time, crashes or panics is logged with `kit.failed` and `equal: false`, and
+counts against the comparison. `skipped` is only for an edit that is not compared: one with an
+override, with a configured path judge, or with no urzua on `PATH`.
 
 ## What still goes through urzua's own hook
 
@@ -78,6 +84,8 @@ are still urzua's.
 |---|---|
 | No urzua on `PATH`, or it does not start | The edit goes ahead with a `not-run` report. CI still judges the change. |
 | The urzua found first has no `judge` command | The edit is refused, naming that urzua, its version and the version needed. |
+| `urzua judge` crashes or prints no verdict | urzua's own hook decides. |
+| That hook gives no answer either | The configuration decides: refused unless every configuration that governs the edit surely lets an unjudged edit through (`on_unjudged`), else let through with a message. |
 | No answer before the deadline | The edit is refused. |
 
 The deadline is urzua's `harness.limits.hook_timeout_seconds` (120 seconds unless set) less 15.
@@ -86,7 +94,12 @@ The deadline is urzua's `harness.limits.hook_timeout_seconds` (120 seconds unles
 
 Set `AGENT_HARNESS_KIT_LOG` to a file, and each edit adds one JSON line: the `route` (`judge`,
 `urzua-harness`, or `kit` when the kit answered alone), why, the verdict, and urzua's full text for a
-refusal in `detail`. The log is off by default, and the hook never writes to stderr.
+refusal in `detail`. The log is off by default, and the hook never writes to stderr. The file must be
+a regular one.
+
+**The log can hold text from your files.** Paths are hashed, but `detail` is urzua's own message, which
+can name the file and quote values from the edit, such as a status or a title. The shadow file holds
+neither.
 
 ## Work on it
 

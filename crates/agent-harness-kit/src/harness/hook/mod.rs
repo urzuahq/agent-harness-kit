@@ -223,7 +223,7 @@ impl Hook {
     }
 
     fn ask_urzua(&self, payload: &[u8]) -> Result<Answer, Fail> {
-        let path = urzua::on_path()
+        let path = urzua::on_path("urzua")
             .ok_or_else(|| Fail::DidNotStart("urzua is not on PATH".to_string()))?;
         let urzua = Urzua {
             path,
