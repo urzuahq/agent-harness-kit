@@ -1,7 +1,7 @@
 ---
 Status: Draft
 Date: 2026-12-25
-Version: '0.4'
+Version: '0.5'
 ---
 # 1. The edit hook and its routes
 
@@ -65,7 +65,10 @@ runs**, and when that gives no answer either, the configuration decides.
    same directory and environment. Its stdout is the answer, byte for byte, a missing urzua included:
    that command decides what one means. Which shell the host uses cannot be seen, so `bash` is asked
    and then `sh`: the second when the first gave no answer, and both where the direct way was not open,
-   the stricter answer standing.
+   the stricter answer standing. Known gap: when the payload carries a `tool_use_id`, as Claude Code's
+   does, the first urzua claims the call and the second repeats its answer, so the two are not
+   independent. It matters only where `PATH` needs a shell to read it (a literal `~`), the host's shell
+   reads it differently from `bash`, and another urzua lies in the place only `bash` finds.
 5. **No verdict at all**: when urzua is there and that command got no answer from it, the configuration
    decides, by the rule of urzua's hook when its engine is dead. Every `.urzua/config.yaml` at or above
    the session's directories and the file, as written and with links followed, is read. The edit goes
@@ -184,7 +187,7 @@ What the kit reads of its surroundings, and how urzua's hook reads the same:
 | Read | The same as urzua's hook? |
 |---|---|
 | `PATH`, for urzua | Only when plain (section 3, step 2); otherwise a shell reads it. |
-| `CLAUDE_PROJECT_DIR` | Yes: unset or empty is the hook's directory, and one with no configuration is ignored. With `..` or not UTF-8 it may not be, and the edit is relayed. |
+| `CLAUDE_PROJECT_DIR` | Unset or empty, the kit takes the hook's directory where urzua takes the nearest governed repository; `judge` is asked only when those are one repository. One with no configuration is ignored by both. With `..` or not UTF-8 it may not be, and the edit is relayed. |
 | The hook's directory, and the payload's `cwd` | All must be in the one repository; otherwise relayed. A `cwd` that cannot be entered is replaced by the project, as there. |
 | `HOME` | `~` in an MCP path is expanded only to name files to relay. A relative one is relayed. |
 | `GIT_*` | Not read, only looked for; any that may matter is relayed. The kit does not run git. |
@@ -213,3 +216,4 @@ therefore be no shorter than `hook_timeout_seconds`.
 > | 2026-12-25 | 0.2 | After review: any failure of `judge` goes to urzua's hook, and the configuration decides when that fails too; one absolute path to urzua; only regular files, opened without waiting; the answer is printed before the log; the shadow runs the kit as a process with its own time and logs its failures; refusals name both groups and the file a link reaches. |
 > | 2026-12-25 | 0.3 | After the second review: a failure of `describe` also goes to urzua's hook, where 0.2 let the edit through; urzua is found and started as a shell does it; the repository is agreed between the nearest `.git` and git, and `judge` is not asked with a relative entry in `PATH`; the deadline is urzua's reading of the setting; a call the kit finds no file in goes to urzua's hook; sections 8 and 9 list the settings read and every way an edit goes through unjudged. |
 > | 2026-12-25 | 0.4 | After the third review: the relay is the very command urzua's installed hook runs, in a shell, and decides what a missing urzua means; the kit's own search of `PATH` is only a fast way for a plain one; `judge` is asked only when the session's directories and the file share one repository with one configuration, and the kit no longer runs git; the tool is decided before any process starts. |
+> | 2026-12-25 | 0.5 | After the fourth review, wording only: two shells asked about one call do not answer independently (section 3, step 4), and an unset `CLAUDE_PROJECT_DIR` is not read as urzua reads it (section 9). |
