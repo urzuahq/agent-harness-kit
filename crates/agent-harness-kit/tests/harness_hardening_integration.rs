@@ -10,7 +10,7 @@
 mod common;
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 const TYPES: &str = "schema_version: 2\nrecord_types:\n  adr:\n    dir: \"docs/adr\"\n    required_fields: [\"Status\"]\n    statuses:\n      values: [Proposed, Accepted, Rejected]\n";
@@ -76,10 +76,6 @@ fn run_with_stdin(c: &mut Command, stdin: &str) -> Output {
 fn json(out: &Output) -> serde_json::Value {
     serde_json::from_slice(&out.stdout)
         .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {out:?}"))
-}
-
-fn urzua() -> Command {
-    common::urzua()
 }
 
 /// The editor hook run the way the settings command runs it, with `engine` as
