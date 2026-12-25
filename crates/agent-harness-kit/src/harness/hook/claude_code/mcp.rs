@@ -277,6 +277,8 @@ pub struct Target {
     /// Every other string that may name a file: paths that cannot be turned
     /// into a file's new text, and strings under keys that name no path.
     pub rest: Vec<String>,
+    /// Whether the call names a file under a key for one, and writes.
+    pub writes: bool,
     /// Whether the call holds more than the caps let the scan read.
     pub deep: bool,
 }
@@ -300,6 +302,11 @@ pub fn write(tool: &str, inp: &J) -> Option<Target> {
         }
         (loose, deep) = (Vec::new(), false);
     }
+    let writes = tool_partial
+        || any(&WRITE_EXTRA)
+        || records
+            .iter()
+            .any(|r| r.content.is_some() || r.partial || !r.dest.is_empty());
     let (mut items, mut rest) = (Vec::new(), Vec::<String>::new());
     for r in records {
         match (&r.paths[..], &r.content) {
@@ -307,11 +314,17 @@ pub fn write(tool: &str, inp: &J) -> Option<Target> {
             _ => rest.extend(r.paths),
         }
     }
+    let keyed = !items.is_empty() || !rest.is_empty();
     rest.extend(loose);
     if items.is_empty() && rest.is_empty() && !deep {
         return None;
     }
-    Some(Target { items, rest, deep })
+    Some(Target {
+        items,
+        rest,
+        writes: writes && keyed,
+        deep,
+    })
 }
 
 #[cfg(test)]

@@ -64,9 +64,57 @@ pub fn test_path() -> std::ffi::OsString {
 }
 
 /// The pinned urzua, with no reachable `gh`.
-pub fn urzua() -> Command {
+pub fn released_urzua() -> Command {
     let mut c = Command::new(pinned_urzua());
     c.env("PATH", test_path());
+    c
+}
+
+/// What the moved tests call `urzua`: a script that starts the kit for
+/// `harness hook claude-code edit` and the pinned urzua for anything else.
+pub fn urzua() -> Command {
+    static SHIM: OnceLock<PathBuf> = OnceLock::new();
+    let shim = SHIM.get_or_init(|| {
+        let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("urzua-shim-{}", std::process::id()));
+        executable(
+            &file,
+            &format!(
+                "case \"$*\" in 'harness hook claude-code edit') exec '{}' hook claude-code edit;; esac\nexec '{}' \"$@\"",
+                env!("CARGO_BIN_EXE_agent-harness-kit"),
+                pinned_urzua().display()
+            ),
+        );
+        file
+    });
+    let mut c = Command::new(shim);
+    c.env("PATH", test_path())
+        .env_remove("AGENT_HARNESS_KIT_LOG");
+    c
+}
+
+/// Writes a shell script and makes it executable.
+pub fn executable(file: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = file.with_extension("part");
+    std::fs::write(&tmp, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, file).unwrap();
+}
+
+/// A directory holding a `gh` that prints `login`, for a test that needs a
+/// verified identity.
+pub fn gh_login_dir(login: &str) -> TempDir {
+    let dir = TempDir::new("urzua-gh-login");
+    executable(&dir.join("gh"), &format!("echo '{login}'"));
+    dir
+}
+
+/// [`urzua`] with the `gh` of [`gh_login_dir`].
+pub fn urzua_as(gh: &TempDir) -> Command {
+    let mut c = urzua();
+    let path = test_path();
+    let dirs = std::iter::once(gh.path().to_path_buf()).chain(std::env::split_paths(&path));
+    c.env("PATH", std::env::join_paths(dirs).unwrap());
     c
 }
 
@@ -204,4 +252,73 @@ pub fn sh_in(dir: &Path, script: &str) {
 /// `PATH` with the pinned urzua first.
 pub fn path_with_urzua() -> std::ffi::OsString {
     test_path()
+}
+
+/// Runs `check` as on a pushed commit whose parent is `HEAD`: every edit is
+/// committed on a detached head first, `check` gets the id of the commit before,
+/// and afterwards the edits are staged and the branch is back where it was. A run
+/// with `--actors` refuses an edit nobody committed. The actors file a test writes
+/// into the repository is left out.
+pub fn pushed<T>(dir: &Path, check: impl FnOnce(&str) -> T) -> T {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let before = git(&["rev-parse", "HEAD"]);
+    let branch = git(&["rev-parse", "--symbolic-full-name", "HEAD"]);
+    git(&["checkout", "-q", "--detach"]);
+    git(&["add", "-A", "--", ":/", ":(exclude,top)actors.json"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "pushed"]);
+    let out = check(&before);
+    git(&["reset", "-q", "--soft", &before]);
+    if branch != "HEAD" {
+        git(&["symbolic-ref", "HEAD", &branch]);
+    }
+    out
+}
+
+/// The UTC calendar day (days since 1970-01-01) the test process reads once, so every
+/// fixture date and assertion of a run agree even when midnight UTC passes inside it.
+fn today_epoch_day() -> i64 {
+    static DAY: OnceLock<i64> = OnceLock::new();
+    *DAY.get_or_init(|| {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is after 1970")
+            .as_secs();
+        (secs / 86_400) as i64
+    })
+}
+
+/// The proleptic Gregorian `(year, month, day)` of `epoch_day` days since 1970-01-01
+/// (Howard Hinnant's algorithm).
+pub fn civil_from_days(epoch_day: i64) -> (i64, i64, i64) {
+    let z = epoch_day + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// `YYYY-MM-DD`, `offset` days from today (UTC, read once per process); negative is the past.
+/// Computed here, not by the system `date`, whose flag for a relative day differs between
+/// GNU and BSD.
+pub fn day_offset(offset: i64) -> String {
+    let (year, month, day) = civil_from_days(today_epoch_day() + offset);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// `YYYY-MM-DDT12:00:00Z`, `n` whole days before today (UTC, read once per process).
+pub fn date_days_ago(n: u32) -> String {
+    format!("{}T12:00:00Z", day_offset(-i64::from(n)))
 }

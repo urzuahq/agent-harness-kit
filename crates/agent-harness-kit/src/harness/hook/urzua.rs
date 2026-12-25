@@ -14,8 +14,9 @@ use serde_json::Value;
 pub const NEEDED: &str = "0.4.28";
 
 pub enum Fail {
-    /// The process could not be started, or died without an exit code.
-    DidNotRun(String),
+    DidNotStart(String),
+    /// The process died without an exit code.
+    Killed,
     TimedOut,
 }
 
@@ -24,11 +25,12 @@ pub struct Output {
     pub stdout: Vec<u8>,
 }
 
-/// The `urzua` a shell would run.
+/// The `urzua` a shell would run here, as an absolute path: an entry of `PATH`
+/// may be relative, and the kit runs urzua in more than one directory.
 pub fn on_path() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
-        .map(|dir| dir.join("urzua"))
+        .filter_map(|dir| std::path::absolute(dir.join("urzua")).ok())
         .find(|p| {
             std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
@@ -59,11 +61,16 @@ impl Urzua {
         Ok(Some(version.to_string()))
     }
 
-    /// The judge report, or `None` when urzua answered that it did not judge.
+    /// The judge report, or `None` when urzua gave no verdict. `judge` exits 0
+    /// or 1 with one, so any other end is a failure whatever it printed.
     pub fn judge(&self, query: &Value, root: &Path) -> Result<Option<Value>, Fail> {
         let out = self.run(&["judge"], query.to_string().as_bytes(), Some(root))?;
         let report: Option<Value> = serde_json::from_slice(&out.stdout).ok();
-        Ok(report.filter(|r| r["status"] != "not-run" && r["harness_verdict"].is_object()))
+        Ok(report.filter(|r| {
+            matches!(out.code, 0 | 1)
+                && r["status"] != "not-run"
+                && r["harness_verdict"].is_object()
+        }))
     }
 
     /// urzua's own hook on the same payload.
@@ -73,47 +80,50 @@ impl Urzua {
 
     fn run(&self, args: &[&str], stdin: &[u8], cwd: Option<&Path>) -> Result<Output, Fail> {
         let mut command = Command::new(&self.path);
-        command
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        command.args(args);
         if let Some(d) = cwd {
             command.current_dir(d);
         }
-        let failed = |e: std::io::Error| Fail::DidNotRun(e.to_string());
-        let mut child = command.spawn().map_err(failed)?;
-        let (mut to, mut from) = (child.stdin.take(), child.stdout.take());
-        let input = stdin.to_vec();
-        std::thread::spawn(move || {
-            if let Some(to) = to.as_mut() {
-                let _ = to.write_all(&input);
-            }
-        });
-        let (send, done) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(from) = from.as_mut() {
-                let _ = from.read_to_end(&mut bytes);
-            }
-            let _ = send.send(bytes);
-        });
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        let read = done.recv_timeout(left).ok();
-        while read.is_some() && Instant::now() < self.deadline {
-            if let Some(status) = child.try_wait().map_err(failed)? {
-                let code = status
-                    .code()
-                    .ok_or_else(|| Fail::DidNotRun("it was killed".to_string()))?;
-                return Ok(Output {
-                    code,
-                    stdout: read.unwrap_or_default(),
-                });
-            }
-            std::thread::sleep(Duration::from_micros(200));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        Err(Fail::TimedOut)
+        run(&mut command, stdin, self.deadline)
     }
+}
+
+/// Runs `command` with `stdin` until it ends or `deadline` passes.
+pub fn run(command: &mut Command, stdin: &[u8], deadline: Instant) -> Result<Output, Fail> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let failed = |e: std::io::Error| Fail::DidNotStart(e.to_string());
+    let mut child = command.spawn().map_err(failed)?;
+    let (mut to, mut from) = (child.stdin.take(), child.stdout.take());
+    let input = stdin.to_vec();
+    std::thread::spawn(move || {
+        if let Some(to) = to.as_mut() {
+            let _ = to.write_all(&input);
+        }
+    });
+    let (send, done) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(from) = from.as_mut() {
+            let _ = from.read_to_end(&mut bytes);
+        }
+        let _ = send.send(bytes);
+    });
+    let left = deadline.saturating_duration_since(Instant::now());
+    let read = done.recv_timeout(left).ok();
+    while read.is_some() && Instant::now() < deadline {
+        if let Some(status) = child.try_wait().map_err(failed)? {
+            let code = status.code().ok_or(Fail::Killed)?;
+            return Ok(Output {
+                code,
+                stdout: read.unwrap_or_default(),
+            });
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(Fail::TimedOut)
 }

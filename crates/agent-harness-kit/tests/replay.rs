@@ -112,7 +112,7 @@ impl Session {
             .env("AGENT_HARNESS_KIT_LOG", &log);
         let ours = self.run(kit, payload);
         let line: Value = serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
-        let mut own = common::urzua();
+        let mut own = common::released_urzua();
         own.args(["harness", "hook", "claude-code", "edit"]);
         let theirs = self.run(own, payload);
         let outcome = self.outcome(payload, &line, &ours, &theirs);
@@ -159,7 +159,7 @@ impl Session {
             "actor": "agent", "cwd": p["cwd"], "project_dir": self.project,
             "ask": {"available": p["permission_mode"] == "default" && !subagent, "why_not": "", "question": false},
         });
-        let mut run = common::urzua();
+        let mut run = common::released_urzua();
         run.args(["harness", "run", "edit"]);
         let out = common::with_stdin(&mut self.command(run), request.to_string().as_bytes());
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();

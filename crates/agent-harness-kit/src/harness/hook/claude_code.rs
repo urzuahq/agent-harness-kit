@@ -33,8 +33,14 @@ const ASKING_MODE: &str = "default";
 pub enum Call {
     /// Nothing: a tool that writes no file.
     Nothing,
-    /// Something that is not one whole file: `why`, and the files it may name.
-    Unplaced { why: String, paths: Vec<String> },
+    /// Something that is not one whole file: `why`, which quotes nothing of the
+    /// call, and the files it may name. `loud` is false for a call that only
+    /// may write: nothing is said about it unless it is refused.
+    Unplaced {
+        why: &'static str,
+        paths: Vec<String>,
+        loud: bool,
+    },
     /// One file, and the whole text the edit would leave in it.
     Whole(Box<Edit>),
 }
@@ -100,12 +106,17 @@ pub fn anonymous(payload: &[u8]) -> Vec<u8> {
     doc.compact().into_bytes()
 }
 
-fn unplaced(why: impl Into<String>, paths: Vec<String>) -> Call {
+fn unplaced(why: &'static str, paths: Vec<String>) -> Call {
     Call::Unplaced {
-        why: why.into(),
+        why,
         paths,
+        loud: true,
     }
 }
+
+/// A tool input of the wrong shape: it says nothing reliable about the file, so
+/// none is named, and the session's configuration alone decides.
+const MALFORMED: &str = "the tool input is malformed";
 
 fn call(payload: &J, tool: &str) -> Call {
     let empty = J::Obj(Vec::new());
@@ -140,7 +151,7 @@ fn call(payload: &J, tool: &str) -> Call {
         return Call::Nothing;
     }
     let Some(J::Str(path)) = raw else {
-        return unplaced(format!("{key} is not a string"), vec![shown(raw)]);
+        return unplaced(MALFORMED, Vec::new());
     };
     match proposed(tool, inp, path) {
         Ok(J::Str(content)) => Call::Whole(Box::new(Edit {
@@ -150,7 +161,8 @@ fn call(payload: &J, tool: &str) -> Call {
             ask: Some(ask_of(payload, tool)),
             input: inp.clone(),
         })),
-        Ok(_) => unplaced("the content is not a string", vec![path.clone()]),
+        Ok(_) => unplaced(MALFORMED, Vec::new()),
+        Err(MALFORMED) => unplaced(MALFORMED, Vec::new()),
         Err(why) => unplaced(why, vec![path.clone()]),
     }
 }
@@ -167,10 +179,11 @@ fn mcp_call(tool: &str, inp: &J) -> Call {
             ask: None,
             input: inp.clone(),
         })),
-        _ => unplaced(
-            "the MCP call is not one whole-file write",
-            t.items.into_iter().map(|(p, _)| p).chain(t.rest).collect(),
-        ),
+        _ => Call::Unplaced {
+            why: "the MCP call is not one whole-file write",
+            loud: t.writes || t.deep,
+            paths: t.items.into_iter().map(|(p, _)| p).chain(t.rest).collect(),
+        },
     }
 }
 
@@ -254,18 +267,16 @@ fn truthy(j: Option<&J>) -> bool {
     }
 }
 
-fn read_text(path: &str) -> Result<String, String> {
-    let bytes =
-        std::fs::read(path).map_err(|e| format!("the file cannot be read: {}", e.kind()))?;
-    String::from_utf8(bytes).map_err(|_| "the file is not UTF-8".to_string())
+fn read_text(path: &str) -> Result<String, &'static str> {
+    super::file::read(Path::new(path)).ok_or("the file is not a text file that can be read")
 }
 
 /// The notebook as it will be once NotebookEdit has run.
-fn notebook_proposed(inp: &J, path: &str) -> Result<String, String> {
+fn notebook_proposed(inp: &J, path: &str) -> Result<String, &'static str> {
     let text = read_text(path)?;
-    let mut nb = json::parse(&text).map_err(|e| format!("the notebook is not JSON: {e}"))?;
+    let mut nb = json::parse(&text).map_err(|_| "the notebook is not JSON")?;
     let Some(J::Arr(cells)) = nb.get_mut("cells") else {
-        return Err("the file is not a notebook with cells".to_string());
+        return Err("the file is not a notebook with cells");
     };
     let mode = if truthy(inp.get("edit_mode")) {
         shown(inp.get("edit_mode"))
@@ -284,7 +295,7 @@ fn notebook_proposed(inp: &J, path: &str) -> Result<String, String> {
             index = shown.parse::<usize>().ok().filter(|n| *n < cells.len());
         }
         if index.is_none() {
-            return Err(format!("the cell {shown} is not in the notebook"));
+            return Err("the cell is not in the notebook");
         }
     }
     match mode.as_str() {
@@ -319,13 +330,13 @@ fn notebook_proposed(inp: &J, path: &str) -> Result<String, String> {
                 }
             }
         }
-        other => return Err(format!("an unknown edit_mode '{other}'")),
+        _ => return Err("the edit_mode is unknown"),
     }
     Ok(dumps_indent1(&nb) + "\n")
 }
 
 /// The file's text once the edit tool has run.
-fn proposed(tool: &str, inp: &J, path: &str) -> Result<J, String> {
+fn proposed(tool: &str, inp: &J, path: &str) -> Result<J, &'static str> {
     if tool == "NotebookEdit" {
         return notebook_proposed(inp, path).map(J::Str);
     }
@@ -336,7 +347,7 @@ fn proposed(tool: &str, inp: &J, path: &str) -> Result<J, String> {
     let edits: &[J] = if tool == "MultiEdit" {
         match inp.get("edits") {
             Some(J::Arr(list)) => list,
-            _ => return Err("the edits are not a list".into()),
+            _ => return Err(MALFORMED),
         }
     } else {
         &single
@@ -346,7 +357,7 @@ fn proposed(tool: &str, inp: &J, path: &str) -> Result<J, String> {
         let field = |k: &str| match e.get(k) {
             None => Ok(String::new()),
             Some(J::Str(t)) => Ok(t.clone()),
-            Some(_) => Err(format!("{k} is not a string")),
+            Some(_) => Err(MALFORMED),
         };
         let (old, new) = (field("old_string")?, field("new_string")?);
         let all = truthy(e.get("replace_all"));
@@ -356,10 +367,10 @@ fn proposed(tool: &str, inp: &J, path: &str) -> Result<J, String> {
             text.matches(old.as_str()).count()
         };
         if n == 0 {
-            return Err("an old_string is not in the file".into());
+            return Err("an old_string is not in the file");
         }
         if n > 1 && !all {
-            return Err("an old_string is not unique in the file".into());
+            return Err("an old_string is not unique in the file");
         }
         text = if all {
             text.replace(old.as_str(), &new)

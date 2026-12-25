@@ -15,11 +15,8 @@ pub fn append(file: &Path, message: &str, line: Value) {
     if let (Value::Object(all), Value::Object(line)) = (&mut all, line) {
         all.extend(line);
     }
-    let opened = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(file);
-    if let Ok(mut f) = opened {
+    let mut options = std::fs::OpenOptions::new();
+    if let Some(mut f) = super::file::open(file, options.create(true).append(true)) {
         let _ = f.write_all(format!("{all}\n").as_bytes());
     }
 }
