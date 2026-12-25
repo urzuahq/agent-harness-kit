@@ -19,7 +19,7 @@ pub fn text(report: &Value, rel: &str, edit: &Edit, asks: bool) -> Option<String
     match report["verdict"]["reasons"][0]["rule"].as_str()? {
         "harness.acceptance" => Some(acceptance(report, rel, edit, asks)),
         "harness.protected-paths" => Some(format!(
-            "urzua: {rel} is a protected path, so an agent may not change it. Leave it as it is and ask a person to make this change outside this session."
+            "urzua refused this edit: {rel} is a protected path. Leave it as it is and ask a person to make this change outside this session."
         )),
         _ => None,
     }
@@ -34,7 +34,9 @@ fn finding(rel: &str, first: &Value, count: usize) -> Option<String> {
             n - 1
         ),
     };
-    Some(format!("urzua: refused, {rel}: {reason}. {next}"))
+    Some(format!(
+        "urzua refused this edit to {rel}: {reason}. {next}"
+    ))
 }
 
 fn acceptance(report: &Value, rel: &str, edit: &Edit, asks: bool) -> String {
@@ -54,7 +56,7 @@ fn acceptance(report: &Value, rel: &str, edit: &Edit, asks: bool) -> String {
         }
         _ => format!("Leave the status as it is and ask {who} to change it outside this session."),
     };
-    format!("urzua: only {who} may make this status change in {rel}. {next}")
+    format!("urzua refused this edit: only {who} may make this status change in {rel}. {next}")
 }
 
 const LONGEST: usize = 200;
