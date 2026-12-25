@@ -1,8 +1,7 @@
-//! A small order-preserving JSON model for the agent settings file the install
-//! merges into (`ADR-89` section 2). `serde_json::Value` sorts object keys, which
-//! would reorder a person's file; this keeps member order and keeps a number as
-//! the text it was written with, so every key and entry the install does not
-//! touch comes back as it was.
+//! A small order-preserving JSON model for the hook payload and a notebook.
+//! `serde_json::Value` sorts object keys, which would reorder a person's file;
+//! this keeps member order and keeps a number as the text it was written with,
+//! so everything an edit does not touch comes back as it was.
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum J {
@@ -53,25 +52,14 @@ impl J {
         }
     }
 
-    pub fn is_empty_container(&self) -> bool {
-        matches!(self, J::Arr(a) if a.is_empty()) || matches!(self, J::Obj(o) if o.is_empty())
-    }
-
-    /// The canonical two-space form (`JSON.stringify(x, null, 2)`), no trailing newline.
-    pub fn pretty(&self) -> String {
-        let mut out = String::new();
-        self.write(&mut out, Some(0));
-        out
-    }
-
-    /// One line, no spaces: the form a hash is taken over.
+    /// One line, no spaces.
     pub fn compact(&self) -> String {
         let mut out = String::new();
-        self.write(&mut out, None);
+        self.write(&mut out);
         out
     }
 
-    fn write(&self, out: &mut String, indent: Option<usize>) {
+    fn write(&self, out: &mut String) {
         match self {
             J::Null => out.push_str("null"),
             J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -85,10 +73,8 @@ impl J {
                     if i > 0 {
                         out.push(',');
                     }
-                    newline(out, indent.map(|n| n + 1));
-                    item.write(out, indent.map(|n| n + 1));
+                    item.write(out);
                 }
-                newline(out, indent);
                 out.push(']');
             }
             J::Obj(members) => {
@@ -97,26 +83,12 @@ impl J {
                     if i > 0 {
                         out.push(',');
                     }
-                    newline(out, indent.map(|n| n + 1));
                     write_string(key, out);
                     out.push(':');
-                    if indent.is_some() {
-                        out.push(' ');
-                    }
-                    value.write(out, indent.map(|n| n + 1));
+                    value.write(out);
                 }
-                newline(out, indent);
                 out.push('}');
             }
-        }
-    }
-}
-
-fn newline(out: &mut String, indent: Option<usize>) {
-    if let Some(n) = indent {
-        out.push('\n');
-        for _ in 0..n {
-            out.push_str("  ");
         }
     }
 }
@@ -158,13 +130,10 @@ pub fn parse(text: &str) -> Result<J, String> {
     Ok(value)
 }
 
-/// How deep an array or object may nest (`harness.limits.json_depth`). The
-/// parser, the writer and the drop of the tree all recurse, so a file nested a
-/// hundred thousand levels deep would overflow the stack; a settings file never
-/// nests anywhere near the floor.
-fn max_depth() -> usize {
-    super::limits::get(urzua_core::harness::limits::JSON_DEPTH)
-}
+/// How deep an array or object may nest. The parser, the writer and the drop of
+/// the tree all recurse, so a document nested a hundred thousand levels deep
+/// would overflow the stack.
+const MAX_DEPTH: usize = 128;
 
 struct Parser {
     chars: Vec<char>,
@@ -196,10 +165,9 @@ impl Parser {
     }
 
     fn nested(&mut self, open: impl FnOnce(&mut Self) -> Result<J, String>) -> Result<J, String> {
-        let max = max_depth();
-        if self.depth >= max {
+        if self.depth >= MAX_DEPTH {
             return Err(format!(
-                "the document nests deeper than {max} levels at offset {}",
+                "the document nests deeper than {MAX_DEPTH} levels at offset {}",
                 self.at
             ));
         }
@@ -342,12 +310,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_canonical_document_round_trips_byte_for_byte() {
-        let text = "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\n        \"matcher\": \"Bash\",\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"echo \\\"hi\\\" \\\\ \\n\"\n          }\n        ]\n      }\n    ]\n  },\n  \"n\": 1.50,\n  \"empty\": [],\n  \"obj\": {},\n  \"z\": null,\n  \"a\": true\n}";
-        assert_eq!(parse(text).unwrap().pretty(), text);
-    }
-
-    #[test]
     fn member_order_and_number_spelling_are_kept() {
         let v = parse("{\"b\":1e5,\"a\":[2,3]}").unwrap();
         assert_eq!(v.compact(), "{\"b\":1e5,\"a\":[2,3]}");
@@ -377,17 +339,5 @@ mod tests {
             "}".repeat(100_000)
         ))
         .is_err());
-    }
-
-    #[test]
-    fn a_raised_json_depth_reads_deeper_and_still_refuses_past_it() {
-        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
-        super::super::limits::raise_for_test("json_depth", 200);
-        assert!(parse(&deep(200)).is_ok());
-        assert!(parse(&deep(201)).is_err());
-        // The ceiling parses, writes and drops on a test thread's 2 MiB stack.
-        super::super::limits::raise_for_test("json_depth", 1024);
-        let doc = parse(&deep(1024)).unwrap();
-        assert!(!doc.pretty().is_empty());
     }
 }

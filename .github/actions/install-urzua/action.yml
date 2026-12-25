@@ -1,0 +1,37 @@
+name: install urzua
+description: >-
+  Puts the urzua the kit is tested against first on PATH: the release
+  ci/urzua.pin names, checked against its SHA-256, or a build of urzua's main.
+  The pin is that file's one line, `<version> <sha256>`, and an upgrade is a
+  change to it alone.
+
+inputs:
+  main:
+    description: Whether to build urzua's main instead of taking the pinned release.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: install the pinned release
+      if: inputs.main != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        read -r version sha256 < "$GITHUB_WORKSPACE/ci/urzua.pin"
+        target=x86_64-unknown-linux-gnu
+        mkdir -p "$RUNNER_TEMP/urzua" && cd "$RUNNER_TEMP/urzua"
+        curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o urzua.tgz "https://github.com/urzuahq/urzua/releases/download/v$version/urzua-$target.tar.gz"
+        echo "$sha256  urzua.tgz" | sha256sum -c -
+        tar -xzf urzua.tgz
+        echo "$PWD/urzua-$target" >> "$GITHUB_PATH"
+        "$PWD/urzua-$target/urzua" --version
+    - name: build urzua's main
+      if: inputs.main == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo install --locked --git https://github.com/urzuahq/urzua --branch main --root "$RUNNER_TEMP/urzua-main" urzua-cli
+        echo "$RUNNER_TEMP/urzua-main/bin" >> "$GITHUB_PATH"
+        "$RUNNER_TEMP/urzua-main/bin/urzua" --version

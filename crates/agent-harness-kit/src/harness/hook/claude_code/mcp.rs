@@ -11,16 +11,11 @@
 //! named for reading is left alone unless the call names an output or carries
 //! content.
 //!
-//! A call is judged cheapest first, and the first block ends it: every file
-//! against the gates (one engine process for all of them), then the strings
-//! that could not be placed, then the files whose judgement checks a record.
-//! Beyond a cap of `harness.limits` a call is an edit that was not judged,
-//! never silently cut short.
+//! The kit judges a call that is one whole-file write and nothing else. Any
+//! other call that writes, and one beyond a cap, goes to urzua's own hook.
 
 use super::super::super::json::J;
-use super::super::{engine, text as vtext, truthy};
 use super::text::{as_paths, words_of};
-use super::{Kind, Result1, Run, ALLOWED_NOTES};
 
 const CONTENT_KEYS: [&str; 10] = [
     "content",
@@ -110,48 +105,20 @@ const DEST_WORDS: [&str; 11] = [
     "sink",
 ];
 
-/// A verdict word this build knows.
-fn known(kind: &str) -> bool {
-    kind == "block" || super::QUIET.contains(&kind) || ALLOWED_NOTES.contains(&kind)
-}
-
 fn has(list: &[&str], w: &str) -> bool {
     !w.is_empty() && list.contains(&w)
 }
 
-/// The caps of one call: the built-in floors, raised to the configured
-/// `harness.limits`, never lowered.
-pub struct Caps {
-    depth: usize,
-    path: usize,
-    string: usize,
-    loose: usize,
-    records: usize,
-    items: usize,
-}
-
-impl Caps {
-    pub fn configured(dir: Option<&str>) -> Caps {
-        use urzua_core::harness::limits as l;
-        let limits = super::super::super::limits::of(None, dir.map(std::path::Path::new));
-        let cap = |k: &str| {
-            let floor = l::limit_info(k).map_or(0, |i| i.default);
-            usize::try_from(limits.get(k).max(floor)).unwrap_or(usize::MAX)
-        };
-        Caps {
-            depth: cap(l::INPUT_DEPTH),
-            path: cap(l::PATH_LENGTH),
-            string: cap(l::STRING_LENGTH),
-            loose: cap(l::LOOSE_STRINGS_PER_CALL),
-            records: cap(l::RECORDS_PER_CALL),
-            items: cap(l::PATHS_PER_CALL),
-        }
-    }
-}
+/// The most of one call the kit reads: urzua's own floors for `harness.limits`.
+/// A repository may raise its caps, never lower them, so a call past one of
+/// these is urzua's to read.
+const MAX_DEPTH: usize = 24;
+const MAX_PATH: usize = 4096;
+const MAX_STRING: usize = 65536;
+const MAX_LOOSE: usize = 512;
 
 /// One object of the input: its path fields, its content text, whether it
 /// carries an edit-shaped field, and which path fields name an output.
-#[derive(Clone)]
 struct Rec {
     paths: Vec<String>,
     content: Option<String>,
@@ -159,18 +126,18 @@ struct Rec {
     dest: Vec<String>,
 }
 
-struct Scan<'a> {
-    caps: &'a Caps,
+#[derive(Default)]
+struct Scan {
     records: Vec<Rec>,
     loose: Vec<String>,
     deep: bool,
 }
 
-impl Scan<'_> {
+impl Scan {
     /// Adds what `value` names to `target` (`None`: the loose strings), and its
     /// other readings to the loose strings.
     fn add(&mut self, target: Option<&mut Vec<String>>, value: &str) {
-        let (p, extras) = as_paths(value, self.caps.path);
+        let (p, extras) = as_paths(value, MAX_PATH);
         let into_loose = target.is_none();
         let mut target = target;
         if let Some(p) = p {
@@ -181,7 +148,7 @@ impl Scan<'_> {
                     }
                 }
                 None if !self.loose.contains(&p) => {
-                    if self.loose.len() >= self.caps.loose {
+                    if self.loose.len() >= MAX_LOOSE {
                         self.deep = true;
                     } else {
                         self.loose.push(p);
@@ -192,8 +159,8 @@ impl Scan<'_> {
         }
         for e in extras {
             let in_target = !into_loose && target.as_deref().is_some_and(|t| t.contains(&e));
-            if !self.loose.contains(&e) && !in_target && e.chars().count() <= self.caps.string {
-                if self.loose.len() >= self.caps.loose {
+            if !self.loose.contains(&e) && !in_target && e.chars().count() <= MAX_STRING {
+                if self.loose.len() >= MAX_LOOSE {
                     self.deep = true;
                 } else {
                     self.loose.push(e);
@@ -212,7 +179,7 @@ impl Scan<'_> {
     }
 
     fn walk(&mut self, node: &J, depth: usize) {
-        if depth > self.caps.depth {
+        if depth > MAX_DEPTH {
             self.deep = true;
             return;
         }
@@ -306,274 +273,106 @@ impl Scan<'_> {
 /// What an MCP call writes, when it writes files.
 pub struct Target {
     /// Whole-file writes urzua can judge as they are.
-    items: Vec<(String, String)>,
-    /// Paths that cannot be turned into a file's new text.
-    rest: Vec<String>,
-    /// Other strings, looked at only for a refusal.
-    loose: Vec<String>,
-    /// Whether not judging `rest` is worth saying.
-    loud: bool,
-    deep: bool,
+    pub items: Vec<(String, String)>,
+    /// Every other string that may name a file: paths that cannot be turned
+    /// into a file's new text, and strings under keys that name no path.
+    pub rest: Vec<String>,
+    /// Whether the call names a file under a key for one, and writes.
+    pub writes: bool,
+    /// Whether the call holds more than the caps let the scan read.
+    pub deep: bool,
 }
 
-pub fn write(tool: &str, inp: &J, caps: &Caps) -> Option<Target> {
+pub fn write(tool: &str, inp: &J) -> Option<Target> {
     let name = tool.rsplit("__").next().unwrap_or(tool);
     let words = words_of(name);
     let any = |list: &[&str]| words.iter().any(|w| has(list, w));
-    let write_like = any(&PARTIAL_WORDS) || any(&WRITE_EXTRA);
-    let mut scan = Scan {
-        caps,
-        records: Vec::new(),
-        loose: Vec::new(),
-        deep: false,
-    };
+    let tool_partial = any(&PARTIAL_WORDS);
+    let mut scan = Scan::default();
     scan.walk(inp, 0);
     let (mut records, mut loose, mut deep) = (scan.records, scan.loose, scan.deep);
-    if any(&READ_WORDS) && !write_like {
+    if any(&READ_WORDS) && !tool_partial && !any(&WRITE_EXTRA) {
         // The name is the server's, the arguments are the call's.
-        let kept: Vec<Rec> = records
-            .iter()
-            .filter_map(|r| {
-                if r.content.is_some() {
-                    Some(r.clone())
-                } else if !r.dest.is_empty() {
-                    Some(Rec {
-                        paths: r.dest.clone(),
-                        content: None,
-                        partial: true,
-                        dest: r.dest.clone(),
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if kept.is_empty() {
+        records.retain(|r| r.content.is_some() || !r.dest.is_empty());
+        for r in records.iter_mut().filter(|r| r.content.is_none()) {
+            r.paths = r.dest.clone();
+        }
+        if records.is_empty() {
             return None;
         }
-        (records, loose, deep) = (kept, Vec::new(), false);
+        (loose, deep) = (Vec::new(), false);
     }
-    let tool_partial = any(&PARTIAL_WORDS);
-    let (mut items, mut rest) = (Vec::new(), Vec::<String>::new());
-    for r in &records {
-        match (&r.paths[..], &r.content) {
-            ([one], Some(c)) if !r.partial && !tool_partial => items.push((one.clone(), c.clone())),
-            _ => {
-                for p in &r.paths {
-                    if !rest.contains(p) {
-                        rest.push(p.clone());
-                    }
-                }
-            }
-        }
-    }
-    let keyed = !items.is_empty() || !rest.is_empty();
-    if !(keyed || !loose.is_empty() || deep) {
-        return None;
-    }
-    let writes = write_like
+    let writes = tool_partial
+        || any(&WRITE_EXTRA)
         || records
             .iter()
             .any(|r| r.content.is_some() || r.partial || !r.dest.is_empty());
-    loose.retain(|p| !rest.contains(p));
+    let (mut items, mut rest) = (Vec::new(), Vec::<String>::new());
+    for r in records {
+        match (&r.paths[..], &r.content) {
+            ([one], Some(c)) if !r.partial && !tool_partial => items.push((one.clone(), c.clone())),
+            _ => rest.extend(r.paths),
+        }
+    }
+    let keyed = !items.is_empty() || !rest.is_empty();
+    rest.extend(loose);
+    if items.is_empty() && rest.is_empty() && !deep {
+        return None;
+    }
     Some(Target {
         items,
         rest,
-        loose,
-        loud: keyed && writes,
+        writes: writes && keyed,
         deep,
     })
-}
-
-fn unjudged_tail() -> &'static str {
-    "It is allowed unless the configuration refuses an edit that was not judged; run 'urzua check' before committing."
-}
-
-/// The gates for every whole-file write at once; the files whose judgement
-/// checks a record, or the block that ends the call.
-fn gates(
-    run: &mut Run,
-    tool: &str,
-    items: &[(String, String)],
-    cwd: Option<&str>,
-    results: &mut Vec<Result1>,
-) -> Result<Vec<(String, String)>, String> {
-    let mut records = Vec::new();
-    let mut request = run.request("edit", Some(tool), cwd);
-    request["paths"] = serde_json::json!(items.iter().map(|(p, _)| p).collect::<Vec<_>>());
-    request["content"] = match items {
-        [(_, c)] => serde_json::json!(c),
-        _ => serde_json::Value::Null,
-    };
-    request["contents"] = serde_json::json!(items.iter().map(|(_, c)| c).collect::<Vec<_>>());
-    request["gates_only"] = serde_json::json!(true);
-    let Ok(verdict) = engine(&run.event, &request, cwd) else {
-        results.push(run.engine_unrunnable(cwd, &items[0].0));
-        return Ok(records);
-    };
-    if vtext(&verdict, "verdict") == "block" {
-        return Err(vtext(&verdict, "message").to_string());
-    }
-    if !known(vtext(&verdict, "verdict")) {
-        let message = super::unknown_verdict(vtext(&verdict, "verdict"));
-        let paths = items.iter().map(|(p, _)| p.clone()).collect();
-        results.push(run.unjudged_result(&message, cwd, paths, true, true));
-        return Ok(records);
-    }
-    judge_report(&verdict, results);
-    if let Some(flags) = verdict.get("records").and_then(|f| f.as_array()) {
-        if flags.len() == items.len() {
-            for (item, flag) in items.iter().zip(flags) {
-                if truthy(Some(flag)) {
-                    records.push(item.clone());
-                }
-            }
-            return Ok(records);
-        }
-    }
-    // An engine that does not read a batch: one file at a time.
-    for (path, content) in items {
-        let mut request = run.request("edit", Some(tool), cwd);
-        request["paths"] = serde_json::json!([path]);
-        request["content"] = serde_json::json!(content);
-        request["gates_only"] = serde_json::json!(true);
-        let Ok(verdict) = engine(&run.event, &request, cwd) else {
-            results.push(run.engine_unrunnable(cwd, path));
-            continue;
-        };
-        let (kind, message) = (vtext(&verdict, "verdict"), vtext(&verdict, "message"));
-        if kind == "block" {
-            return Err(message.to_string());
-        }
-        judge_report(&verdict, results);
-        match verdict.get("record") {
-            None if ALLOWED_NOTES.contains(&kind) => {
-                results.push((Kind::Note, message.to_string()))
-            }
-            None => {}
-            Some(flag) if truthy(Some(flag)) => records.push((path.clone(), content.clone())),
-            Some(_) => {}
-        }
-    }
-    Ok(records)
-}
-
-/// The protected-paths judge's report lines a gates answer carries, for the
-/// agent (`MILE-439`).
-fn judge_report(verdict: &serde_json::Value, results: &mut Vec<Result1>) {
-    if let Some(agent) = verdict.get("agent").and_then(|a| a.as_str()) {
-        if !agent.is_empty() {
-            results.push((Kind::Context, agent.to_string()));
-        }
-    }
-}
-
-/// The parts of the call that are not judged as whole-file writes.
-fn unplaced(
-    run: &mut Run,
-    tool: &str,
-    target: &Target,
-    cwd: Option<&str>,
-    caps: &Caps,
-    results: &mut Vec<Result1>,
-) {
-    let overflow: Vec<String> = target
-        .items
-        .iter()
-        .skip(caps.items)
-        .map(|(p, _)| p.clone())
-        .collect();
-    if !overflow.is_empty() {
-        let message = format!("urzua harness: urzua did NOT judge this edit ({tool} writes {} files, more than the {} it reads in one call; the first {} were judged against the gates). {}", target.items.len(), caps.items, caps.items, unjudged_tail());
-        let r = run.unjudged_result(&message, cwd, overflow, false, true);
-        results.push(r);
-    }
-    if target.deep {
-        let message = format!("urzua harness: urzua did NOT judge this edit ({tool}: its input has more strings or nests deeper than the translator reads). {}", unjudged_tail());
-        let r = run.unjudged_result(&message, cwd, Vec::new(), false, true);
-        results.push(r);
-    }
-    let candidates: Vec<String> = target.rest.iter().chain(&target.loose).cloned().collect();
-    if !candidates.is_empty() {
-        let shown = if target.rest.is_empty() {
-            "an unparsed path".to_string()
-        } else {
-            target.rest.join(", ")
-        };
-        let message = format!("urzua harness: urzua did NOT judge this edit ({tool} on {shown}: the call is not a whole-file write urzua can read). {}", unjudged_tail());
-        let loud = target.loud && !target.rest.is_empty();
-        let r = run.unjudged_result(&message, cwd, candidates, false, loud);
-        results.push(r);
-    }
-}
-
-pub fn judge(run: &mut Run, tool: &str, target: Target, cwd: Option<&str>, caps: &Caps) {
-    let mut results: Vec<Result1> = Vec::new();
-    let items: Vec<(String, String)> = target.items.iter().take(caps.items).cloned().collect();
-    let mut records = Vec::new();
-    if !items.is_empty() {
-        match gates(run, tool, &items, cwd, &mut results) {
-            Ok(r) => records = r,
-            Err(block) => return run.decide(&[(Kind::Block, block)]),
-        }
-    }
-    unplaced(run, tool, &target, cwd, caps, &mut results);
-    if results.iter().any(|(k, _)| *k == Kind::Block) {
-        return run.decide(&results);
-    }
-    if records.len() > caps.records {
-        let shown: Vec<&str> = records
-            .iter()
-            .take(caps.records)
-            .map(|(p, _)| p.as_str())
-            .collect();
-        let message = format!("urzua harness: urzua did NOT judge this edit ({tool} writes {} files that are checked as records, more than the {} it judges in one call: {}). Write them in separate calls. {}", records.len(), caps.records, shown.join(", ") + ", ...", unjudged_tail());
-        let paths = records.iter().map(|(p, _)| p.clone()).collect();
-        let r = run.unjudged_result(&message, cwd, paths, false, true);
-        results.push(r);
-        return run.decide(&results);
-    }
-    for (path, content) in &records {
-        let mut request = run.request("edit", Some(tool), cwd);
-        request["paths"] = serde_json::json!([path]);
-        request["content"] = serde_json::json!(content);
-        let Ok(verdict) = engine(&run.event, &request, cwd) else {
-            results.push(run.engine_unrunnable(cwd, path));
-            continue;
-        };
-        let (kind, message) = (vtext(&verdict, "verdict"), vtext(&verdict, "message"));
-        if kind == "block" {
-            return run.decide(&[(Kind::Block, message.to_string())]);
-        }
-        if let Some(r) = super::relayed(&verdict) {
-            results.push(r);
-        } else if ALLOWED_NOTES.contains(&kind) {
-            results.push((Kind::Note, message.to_string()));
-        } else if !known(kind) {
-            let message = super::unknown_verdict(kind);
-            results.push(run.unjudged_result(&message, cwd, vec![path.clone()], true, true));
-        }
-    }
-    run.decide(&results);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness::json::parse;
+
+    fn target(tool: &str, input: &str) -> Option<Target> {
+        write(tool, &parse(input).unwrap())
+    }
 
     #[test]
-    fn with_no_configuration_the_caps_are_the_floors() {
-        let caps = Caps::configured(Some("/nonexistent-urzua-dir"));
-        assert_eq!(
+    fn a_whole_file_write_is_one_item_and_nothing_else() {
+        let t = target("mcp__fs__write_file", r#"{"path":"/a","content":"x"}"#).unwrap();
+        assert_eq!(t.items, [("/a".to_string(), "x".to_string())]);
+        assert!(t.rest.is_empty() && !t.deep);
+    }
+
+    #[test]
+    fn a_partial_edit_a_stray_string_and_a_deep_input_are_not_whole_writes() {
+        for (tool, input) in [
+            ("mcp__fs__edit_file", r#"{"path":"/a","content":"x"}"#),
             (
-                caps.depth,
-                caps.path,
-                caps.string,
-                caps.loose,
-                caps.records,
-                caps.items
+                "mcp__fs__write_file",
+                r#"{"path":"/a","old_text":"x","new_text":"y"}"#,
             ),
-            (24, 4096, 65536, 512, 8, 512)
+            (
+                "mcp__fs__write_file",
+                r#"{"path":"/a","content":"x","mode":"w"}"#,
+            ),
+        ] {
+            assert!(!target(tool, input).unwrap().rest.is_empty(), "{input}");
+        }
+        let deep = format!(
+            "{}{{\"path\":\"/a\",\"content\":\"x\"}}{}",
+            "{\"w\":".repeat(30),
+            "}".repeat(30)
         );
+        assert!(target("mcp__fs__write_file", &deep).unwrap().deep);
+    }
+
+    #[test]
+    fn a_reading_tool_is_left_alone_unless_it_names_an_output() {
+        assert!(target("mcp__fs__read_file", r#"{"path":"/a"}"#).is_none());
+        assert!(target(
+            "mcp__fs__get_page",
+            r#"{"url":"https://x/y","output":"/a"}"#
+        )
+        .is_some());
     }
 }

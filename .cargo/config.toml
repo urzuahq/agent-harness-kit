@@ -1,0 +1,9 @@
+# No git command a test runs reads this machine's configuration, whose signing
+# or hooks could reach the suite.
+[env]
+GIT_CONFIG_GLOBAL = { value = "/dev/null", force = true }
+GIT_CONFIG_NOSYSTEM = { value = "1", force = true }
+GIT_AUTHOR_NAME = { value = "kit test", force = true }
+GIT_AUTHOR_EMAIL = { value = "test@example.com", force = true }
+GIT_COMMITTER_NAME = { value = "kit test", force = true }
+GIT_COMMITTER_EMAIL = { value = "test@example.com", force = true }

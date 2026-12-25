@@ -1,9 +1,6 @@
-//! `acceptance.in_session: ask` (`ADR-102`, amendment of 2026-11-17): an
-//! agent's edit that makes a gated move is put to the person through the host's
-//! permission prompt, with its receipt, instead of being refused; it stays
-//! refused where the person cannot be asked; nothing is stored; and the local
-//! check reads the receipt row only where `require_evidence` is on, while CI's
-//! actors file is what CI judges. Real git repositories and the real binary.
+//! `acceptance.in_session: ask`: an agent's edit that makes a gated move is put
+//! to the person through the host's permission prompt, with its receipt; it
+//! stays refused where the person cannot be asked; and nothing is stored.
 
 mod common;
 
@@ -318,30 +315,6 @@ fn with_the_editor_hook_on_the_receipt_passes_the_record_check_before_the_person
 }
 
 #[test]
-fn the_installed_instructions_say_a_gated_edit_prompts_the_person() {
-    let dir = repo(
-        "instructions",
-        &config(ASK).replace(
-            "  adapters: [claude-code]\n",
-            "  adapters: [claude-code]\n  instructions_file: AGENTS.md\n",
-        ),
-    );
-    std::fs::write(dir.join("AGENTS.md"), "# Agents\n").unwrap();
-    let out = common::urzua()
-        .args(["harness", "install"])
-        .current_dir(&dir)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let text = std::fs::read_to_string(dir.join("AGENTS.md")).unwrap();
-    assert!(text.contains("prompts the person to approve it"), "{text}");
-    assert!(
-        text.contains("never change a gated status without that answer"),
-        "{text}"
-    );
-}
-
-#[test]
 fn the_reason_opens_with_the_engines_own_sentence_and_the_title_is_marked_and_sanitised() {
     let dir = repo("hostile", &config(ASK));
     let title = format!(
@@ -422,38 +395,6 @@ fn edit_tools_cannot_write_the_git_directory_or_a_git_pointer_file() {
         let v = hook(&dir, "edit", &p, "Alice");
         assert_eq!(decision(&v).0, "deny", "{rel}: {v}");
     }
-}
-
-#[test]
-fn without_the_mode_the_check_says_exactly_what_it_said_before() {
-    let edit = |dir: &Path| {
-        std::fs::write(
-            dir.join("docs/adr/ADR-1-a.md"),
-            accepted(PROPOSED).replace("---\n#", "Accepted-on: 2026-11-17\n---\n#"),
-        )
-        .unwrap();
-    };
-    let absent = repo("off-absent", &config(""));
-    let refuse = repo("off-refuse", &config(", in_session: refuse"));
-    edit(&absent);
-    edit(&refuse);
-    let (a, out_a) = check_base(&absent, &[]);
-    let (b, out_b) = check_base(&refuse, &[]);
-    assert_eq!((a, b), (0, 0), "{out_a}");
-    let findings = |o: &str| {
-        let mut f = serde_json::from_str::<serde_json::Value>(o).unwrap()["findings"].clone();
-        for finding in f.as_array_mut().unwrap() {
-            if let Some(d) = finding["detail"].as_object_mut() {
-                d.remove("authority_rev");
-            }
-            if let Some(n) = finding["needs"].as_object_mut() {
-                n.remove("resolved_at");
-            }
-        }
-        f
-    };
-    assert_eq!(findings(&out_a), findings(&out_b));
-    assert!(!out_a.contains("agent session"), "{out_a}");
 }
 
 #[test]
@@ -554,18 +495,6 @@ fn under_require_evidence_expected_on_a_flagged_run_the_receipt_row_is_info() {
         "{found:?}"
     );
     assert!(found[0].contains("not verified"), "{found:?}");
-}
-
-#[test]
-fn under_require_evidence_a_move_with_no_row_is_the_error_it_was() {
-    let on = repo("strict-hand-on", &strict(ASK));
-    let off = repo("strict-hand-off", &strict(""));
-    accept_by_hand(&on);
-    accept_by_hand(&off);
-    let (a, out_a) = check_base(&on, &[]);
-    let (b, out_b) = check_base(&off, &[]);
-    assert_eq!((a, b), (1, 1), "{out_a}");
-    assert_eq!(decider_findings(&out_a), decider_findings(&out_b));
 }
 
 #[test]

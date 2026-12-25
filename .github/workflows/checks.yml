@@ -1,0 +1,88 @@
+name: checks
+
+on:
+  workflow_call:
+    inputs:
+      urzua-main:
+        description: Run against a build of urzua's main, not the pinned release.
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - uses: urzuahq/platform/ci/actions/install-cargo-tools@019c62213e5d584ec55500cb858d47616bf6a99b # v0.11.6
+      - run: cargo machete
+      - run: cargo deny check
+      - name: the ban on urzua's crates can fail
+        run: ci/deny-planted.sh
+      - run: cargo build --workspace --release --locked
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/install-urzua
+        with:
+          main: ${{ inputs.urzua-main }}
+      - uses: urzuahq/platform/ci/actions/install-nextest@019c62213e5d584ec55500cb858d47616bf6a99b # v0.11.6
+      - uses: urzuahq/platform/ci/actions/rust-tests@019c62213e5d584ec55500cb858d47616bf6a99b # v0.11.6
+        with:
+          leak-prefix: urzua-
+          doctests: "false"
+      - name: what the replay of the captured payloads counted
+        run: cargo test --locked --test replay the_payloads -- --nocapture
+
+  replay:
+    name: replay (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/4, 2/4, 3/4, 4/4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: urzuahq/urzua
+          ref: main
+          fetch-depth: 0
+          path: target/urzua-history
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: false
+      - uses: ./.github/actions/install-urzua
+        with:
+          main: ${{ inputs.urzua-main }}
+      - name: replay the last 500 record commits of urzua
+        env:
+          KIT_REPLAY_REPO: ${{ github.workspace }}/target/urzua-history
+          KIT_REPLAY_SHARD: ${{ matrix.shard }}
+        run: cargo test --locked --test replay the_record_edits -- --ignored --nocapture

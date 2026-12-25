@@ -1,0 +1,219 @@
+---
+Status: Draft
+Date: 2026-12-25
+Version: '0.5'
+---
+# 1. The edit hook and its routes
+
+What version 0.1 does. It starts from urzua's `SPEC-24` (the harness request, verdict and adapter
+layout) and covers only the hook that runs before an edit. The other parts of `SPEC-24` still
+describe urzua's own harness.
+
+## 1. The boundary
+
+- The kit starts `urzua` as a process and reads JSON from its stdout. It links no `urzua-*` crate.
+  `deny.toml` bans them, and `tests/no_urzua_crates.rs` fails on one in the lock file and on an
+  import of urzua's code.
+- The kit holds no rule. What is allowed, refused or put to a person is urzua's verdict.
+- The command line follows the agent CLI contract, version 1.3 (`urzuahq/agent-cli-kit`): `describe`
+  declares the commands and inputs, `--version` prints one line, and a command line the kit cannot
+  read is a `not-run` report on stdout with exit 2. `hook` is `exempt`, with `protocol: harness-hook`
+  and `cannot_run: report`.
+- The hook exits 0 with its whole answer on stdout, and writes nothing to stderr.
+
+## 2. From a payload to an edit
+
+The adapter reads Claude Code's `PreToolUse` payload and works out the whole text the edit would
+leave:
+
+- **Write**: its content. **Edit**, **MultiEdit**: the file with each `old_string` replaced; one that
+  is absent, or not unique without `replace_all`, cannot be worked out. **NotebookEdit**: the
+  notebook with the cell replaced, inserted or deleted.
+- **An MCP tool** (`mcp__*`): every path-like field is read at any depth. A call with one path and
+  one content, and no other string that may name a file, is a whole-file write. A tool named for
+  reading that names no output and carries no content writes nothing.
+- **Any other tool** is not one urzua installs an edit hook for. The kit prints nothing and starts no
+  process.
+- **A call of an edit tool or an MCP tool in which the kit finds no file**, such as an MCP tool that
+  reads, goes to urzua's own hook. The kit does not decide that it is no edit.
+
+## 3. The routes
+
+One rule holds for every failure and every doubt: the edit goes to **the command urzua's installed hook
+runs**, and when that gives no answer either, the configuration decides.
+
+1. **The tool** is decided first. One urzua installs no edit hook for starts no process.
+2. **The direct way** is taken only where every shell would run the same urzua: each entry of `PATH` is
+   absolute, a file named `urzua` is on it, and the environment defines no shell function and no
+   `BASH_ENV`. `urzua describe` must then exit 0 and list the `judge` command. An urzua that ran and
+   reported a version before 0.4.28 is refused by name, with its version and the version needed, where
+   a configuration governs the edit. Everything else takes step 4.
+3. **`judge`**: `urzua judge` is asked when all of these hold, and otherwise step 4 follows:
+   - the edit is one whole file, with an absolute path in the repository and no `..`;
+   - the session's project, the directory the hook runs in, the payload's directory and the file, as
+     written and with its links followed, all have the same nearest `.git`, and the
+     `.urzua/config.yaml` beside it is the only one at or above any of them. A subfolder with its own
+     configuration, a nested repository, a linked worktree and a file outside therefore take step 4;
+   - no `URZUA_HOOK_OVERRIDE` is set; no `GIT_` variable is set but those that cannot point git at
+     another repository; `HOME`, `XDG_CONFIG_HOME` and `GIT_CONFIG_GLOBAL` are absolute; and
+     `CLAUDE_PROJECT_DIR` has no `..`;
+   - the configuration can be read, is YAML with no tag and no merge key, and does not set
+     `harness.guardrails.protected-paths.judge`, since the query cannot say which tool was used and
+     that judge is told.
+4. **`urzua-harness`**: the payload goes unchanged to the command `urzua harness install` writes
+   (`src/harness/hook/installed-hook.sh`, held to the installed urzua's by a test), in a shell, in the
+   same directory and environment. Its stdout is the answer, byte for byte, a missing urzua included:
+   that command decides what one means. Which shell the host uses cannot be seen, so `bash` is asked
+   and then `sh`: the second when the first gave no answer, and both where the direct way was not open,
+   the stricter answer standing. Known gap: when the payload carries a `tool_use_id`, as Claude Code's
+   does, the first urzua claims the call and the second repeats its answer, so the two are not
+   independent. It matters only where `bash` and the host's shell find different urzuas: a literal `~` in
+   `PATH`, or `BASH_ENV` or an exported shell function that changes what `bash` runs.
+5. **No verdict at all**: when urzua is there and that command got no answer from it, the configuration
+   decides, by the rule of urzua's hook when its engine is dead. Every `.urzua/config.yaml` at or above
+   the session's directories and the file, as written and with links followed, is read. The edit goes
+   through, with a message, only when each surely lets an unjudged edit through. Otherwise it is
+   refused.
+
+**The deadline** is urzua's `harness.limits.hook_timeout_seconds` less 15 seconds, for all processes
+together: 105 seconds unless the configuration sets more. When it passes, the process is stopped and
+the edit is refused. A panic inside the kit refuses the edit too.
+
+**Files**: every file the kit opens (the edited file, the configuration, the log and the shadow) is
+opened without waiting and used only when it is a regular file, so a pipe or a device cannot hold the
+hook past the host's own timeout, where the edit would go through.
+
+## 4. The query and the answer
+
+The query is urzua's `judge` query with `base: null`, `person: null`, `actor: agent`, one path and
+its content, and `ask: {available, why_not}`. `available` is true only for a Write, Edit or
+MultiEdit of the main session in the permission mode `default`, the only one in which the host
+shows the person a prompt. An MCP call sends no `ask`. The question route is never asked for.
+
+The answer is read from the report's `harness_verdict`. `verdict.kind` is not used: with no person
+in the query it turns every `ask` into a refusal.
+
+| `harness_verdict.verdict` | Answer |
+|---|---|
+| `allow`, `not-governed` | Nothing, or the `agent` report as context for the agent; with `person`, for the person too. |
+| `allow-with-warnings`, `allow-unjudged` | The report, as context and as a message to the person. |
+| `ask` | The host's prompt with urzua's text. The tool input is rewritten to write `harness_verdict.content`, the file with its receipt, so what the person approves is what is written. |
+| `block` | A refusal (section 5). |
+| anything else, or status `not-run` | The `urzua-harness` route. |
+
+A `block` by the acceptance guardrail also takes the `urzua-harness` route when `in_session` is
+`ask`, the host shows no prompt and the tool could carry a receipt: urzua's hook then asks through
+the agent's question tool, which stores a challenge, and `judge` stores nothing.
+
+## 5. The refusal text
+
+One sentence with the reason and one with what to do next, from the report's structured fields and
+the first sentence of the first finding. No list and no rule names. urzua's full text is in the log
+line's `detail`.
+
+- A status move that two decider groups must approve names both and asks for a pull request.
+- A write through a link names the protected file it reaches.
+- Where the kit is not sure of a true short sentence, the edit takes the `urzua-harness` route and
+  urzua's text stands: an edit urzua could not judge, a refusal by another group than the findings name, a write that two gates cover under two names,
+  and a person who could have been asked and was not.
+
+## 6. The log
+
+`AGENT_HARNESS_KIT_LOG` names a regular file. After the answer is printed, each edit appends one JSON
+object: `time`, `level`, `message` (the contract's log line), `tool`, `path` (a hash), `route`, `why`,
+`failed`, `verdict`, `decision` (`allow`, `ask` or `refuse`), `record`, `detail`, `budget_s` (the
+hook's time) and `ms`. `failed` is
+true when the answer stands in for a verdict that never came. `detail` is urzua's message and can quote
+values from the edit; no other field quotes the edit. Unset, nothing is written.
+
+## 7. The shadow
+
+`--shadow <file>` compares and decides nothing: stdout stays empty. For each edit it takes the kit's
+answer, then the answer of `urzua harness hook claude-code edit`, and appends one line: `tool`,
+`path` (a hash), `record`, `kit` (`route`, `decision`, `verdict`, `ms`), `urzua` (`decision`, `ms`),
+`same_output` and `equal`. `equal` is true when the decisions agree and the outputs are the same, a
+refusal's wording apart. `record` is null when `urzua judge` did not answer.
+
+The kit's side is the real hook, started as a process, and each side has the hook's whole time. A kit
+that runs out of time, crashes, panics or gets no verdict is logged as `kit: {failed, ms}` with
+`equal: false`. When only urzua's hook gives no answer, `urzua` holds `failed` and `equal` is null.
+`skipped` is only for an edit that is not run: an override, a configured path judge, or no urzua on
+`PATH`.
+
+A second run of urzua's hook would leave traces, so the shadow avoids them:
+
+| Trace | How it is avoided |
+|---|---|
+| The claim of a call in `.git/urzua/hook-calls`, which the real hook would wait on | `tool_use_id` is taken out of the payload; urzua claims no call without one. |
+| A question stored for the person, or an approval used up | `session_id` is taken out; urzua refuses before it reads or writes the store. |
+| A row in the override log | An edit with an override set is not run. Its line says `skipped`. |
+| A run of a configured `protected-paths.judge` command | The same: `skipped`. |
+
+One trace stays: urzua's scope index in `.git/urzua`, a cache keyed by content that `urzua judge`
+keeps too. It changes no verdict. The kit runs first, so urzua's time can gain from it.
+
+## 8. The settings the kit reads by itself
+
+All from `.urzua/config.yaml`, read with the YAML library urzua uses. Everything else in it is urzua's
+to read.
+
+| Setting | Used for | Invalid, of the wrong type, missing | File unreadable or not YAML |
+|---|---|---|---|
+| `limits.hook_timeout_seconds` | the deadline | urzua is asked (`urzua harness limits`), so its rules hold: a whole number from 120 to 600 in a configuration that loads, else 120 | 120 |
+| `guardrails.protected-paths.judge` | the route | any value that is set, `null` too, goes to urzua's hook; missing: `judge` may be asked | urzua's hook |
+| `guardrails.acceptance.in_session` | who answers a refused status move, and the refusal's words | only `ask` counts; any other value urzua does not load, so `judge` gives no verdict | urzua's hook |
+| `guardrails.{acceptance, protected-paths, editor-hook}.enabled` | an edit nothing judged | off when missing, `null` or `false`; any other value is on | refused |
+| the same guardrails' `on_unjudged` | an edit nothing judged | only the string `allow` allows; missing or `null` is urzua's default (`deny` for `acceptance`, `allow` for the others) | refused |
+
+A tag or a merge key (`<<`) anywhere counts as a file that cannot be read. The tests compare the kit
+with urzua over a table of these (`tests/never_looser.rs`).
+
+## 9. Where an edit goes through without a verdict from urzua
+
+This is the whole list. Every other answer that lets an edit through is `urzua judge`'s verdict or the
+output of urzua's hook.
+
+| Path | Why it is safe |
+|---|---|
+| A tool that is neither Write, Edit, MultiEdit, NotebookEdit nor `mcp__*` | urzua installs no edit hook for it, and its hook says nothing about it. |
+| The installed hook's command finds no urzua in any shell | Not the kit's decision: it is that command's own answer (`ADR-114`, item 1), a report where a configuration governs the session and silence elsewhere. CI judges. |
+| urzua is there and gave no answer, and every configuration surely allows an unjudged edit | The repository chose it (`on_unjudged`), and urzua's hook does the same when its engine is dead. The kit reads every configuration above, urzua's hook only some, so the kit can only refuse more. |
+| urzua gave no answer, and nothing governs the edit | As above. |
+| urzua gave no answer, and the call names no file the kit can find | urzua's hook says nothing about such a call with a dead engine either. A call with any string that may be a file, a malformed one and an unreadable payload are not in this row. |
+| `--shadow` | It never decides; urzua's installed hook does. |
+
+What the kit reads of its surroundings, and how urzua's hook reads the same:
+
+| Read | The same as urzua's hook? |
+|---|---|
+| `PATH`, for urzua | Only when plain (section 3, step 2); otherwise a shell reads it. |
+| `CLAUDE_PROJECT_DIR` | Unset or empty, the kit takes the hook's directory where urzua takes the nearest governed repository; `judge` is asked only when those are one repository. Set to a directory that does not itself hold `.urzua/config.yaml`, urzua has no session project and the kit takes the hook's directory. With `..` or not UTF-8 it may not be, and the edit is relayed. |
+| The hook's directory, and the payload's `cwd` | All must be in the one repository; otherwise relayed. A `cwd` that cannot be entered is replaced by the project, as there. |
+| `HOME` | `~` in an MCP path is expanded only to name files to relay. A relative one is relayed. |
+| `GIT_*` | Not read, only looked for; any that may matter is relayed. The kit does not run git. |
+| `.urzua/config.yaml` | Section 8; more than one relays. |
+
+Outside the kit's reach, and the same for urzua's hook: the host lets an edit through when it stops the
+hook at its own timeout, or when the hook's process is killed. The timeout in the settings must
+therefore be no shorter than `hook_timeout_seconds`.
+
+## 10. What shows it
+
+- The tests of urzua's own suite that run the edit hook and need nothing from inside urzua, with
+  their assertions unchanged (`tests/harness_*`).
+- `tests/never_looser.rs`: the kit beside the hook `urzua harness install` writes, and beside a real
+  urzua whose engine is broken in the same way, over a table of failures, of configurations and of
+  planted programs. It fails when the kit is ever looser.
+- `tests/replay.rs`: the payloads of urzua's tests and one record edit from each of the last 500
+  urzua commits that touch a record, through the kit and through urzua's hook. It prints its counts,
+  and fails under a floor or on any difference but the wording of a refusal.
+
+> **Revision log**
+>
+> | Date | Version | Change |
+> |---|---|---|
+> | 2026-12-25 | 0.1 | First version, started from urzua's `SPEC-24` at version 0.79, for the edit hook only. |
+> | 2026-12-25 | 0.2 | After review: any failure of `judge` goes to urzua's hook, and the configuration decides when that fails too; one absolute path to urzua; only regular files, opened without waiting; the answer is printed before the log; the shadow runs the kit as a process with its own time and logs its failures; refusals name both groups and the file a link reaches. |
+> | 2026-12-25 | 0.3 | After the second review: a failure of `describe` also goes to urzua's hook, where 0.2 let the edit through; urzua is found and started as a shell does it; the repository is agreed between the nearest `.git` and git, and `judge` is not asked with a relative entry in `PATH`; the deadline is urzua's reading of the setting; a call the kit finds no file in goes to urzua's hook; sections 8 and 9 list the settings read and every way an edit goes through unjudged. |
+> | 2026-12-25 | 0.4 | After the third review: the relay is the very command urzua's installed hook runs, in a shell, and decides what a missing urzua means; the kit's own search of `PATH` is only a fast way for a plain one; `judge` is asked only when the session's directories and the file share one repository with one configuration, and the kit no longer runs git; the tool is decided before any process starts. |
+> | 2026-12-25 | 0.5 | After the fourth review, wording only: two shells asked about one call do not answer independently (section 3, step 4), and an unset `CLAUDE_PROJECT_DIR` is not read as urzua reads it (section 9). |
