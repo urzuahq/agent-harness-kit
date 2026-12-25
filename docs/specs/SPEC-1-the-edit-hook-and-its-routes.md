@@ -187,7 +187,7 @@ What the kit reads of its surroundings, and how urzua's hook reads the same:
 | Read | The same as urzua's hook? |
 |---|---|
 | `PATH`, for urzua | Only when plain (section 3, step 2); otherwise a shell reads it. |
-| `CLAUDE_PROJECT_DIR` | Unset or empty, the kit takes the hook's directory where urzua takes the nearest governed repository; `judge` is asked only when those are one repository. One that names a directory with no configuration above it does not count for either: the kit then takes the hook's directory. With `..` or not UTF-8 it may not be, and the edit is relayed. |
+| `CLAUDE_PROJECT_DIR` | Unset or empty, the kit takes the hook's directory where urzua takes the nearest governed repository; `judge` is asked only when those are one repository. Set to a directory that does not itself hold `.urzua/config.yaml`, urzua has no session project and the kit takes the hook's directory. With `..` or not UTF-8 it may not be, and the edit is relayed. |
 | The hook's directory, and the payload's `cwd` | All must be in the one repository; otherwise relayed. A `cwd` that cannot be entered is replaced by the project, as there. |
 | `HOME` | `~` in an MCP path is expanded only to name files to relay. A relative one is relayed. |
 | `GIT_*` | Not read, only looked for; any that may matter is relayed. The kit does not run git. |
