@@ -255,16 +255,17 @@ fn truthy(j: Option<&J>) -> bool {
 }
 
 fn read_text(path: &str) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    String::from_utf8(bytes).map_err(|e| format!("cannot read {path}: {e}"))
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("the file cannot be read: {}", e.kind()))?;
+    String::from_utf8(bytes).map_err(|_| "the file is not UTF-8".to_string())
 }
 
 /// The notebook as it will be once NotebookEdit has run.
 fn notebook_proposed(inp: &J, path: &str) -> Result<String, String> {
     let text = read_text(path)?;
-    let mut nb = json::parse(&text).map_err(|e| format!("cannot read notebook {path}: {e}"))?;
+    let mut nb = json::parse(&text).map_err(|e| format!("the notebook is not JSON: {e}"))?;
     let Some(J::Arr(cells)) = nb.get_mut("cells") else {
-        return Err(format!("{path} is not a notebook with cells"));
+        return Err("the file is not a notebook with cells".to_string());
     };
     let mode = if truthy(inp.get("edit_mode")) {
         shown(inp.get("edit_mode"))
@@ -402,7 +403,7 @@ fn ask_input(edit: &Edit, content: &str) -> Result<J, String> {
         "Edit" | "MultiEdit" => {
             let current = read_text(path)?;
             if current.is_empty() {
-                return Err(format!("{path} is empty"));
+                return Err("the file is empty".to_string());
             }
             let one = |with_path: bool| {
                 let mut m = Vec::new();

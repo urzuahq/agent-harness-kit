@@ -1,0 +1,18 @@
+name: nightly
+
+# The same checks against a build of urzua's main, so a change there that the
+# kit cannot follow shows before urzua releases it.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "43 4 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+    with:
+      urzua-main: true
