@@ -44,6 +44,7 @@ fn strictness(stdout: &str) -> u8 {
 struct Bench {
     root: common::TempDir,
     installed: String,
+    shell: &'static str,
 }
 
 impl Bench {
@@ -51,6 +52,7 @@ impl Bench {
         let root = common::TempDir::new("urzua-kit-looser");
         let bench = Bench {
             installed: installed_hook().to_string(),
+            shell: SHELLS[0],
             root,
         };
         let dir = bench.dir();
@@ -121,7 +123,7 @@ impl Bench {
     }
 
     fn installed(&self) -> Command {
-        let mut c = Command::new("sh");
+        let mut c = Command::new(self.shell);
         c.args(["-c", &self.installed]);
         c
     }
@@ -209,14 +211,24 @@ fn no_failure_of_urzua_makes_the_kit_looser_than_the_installed_hook() {
     for steps in broken_steps {
         for (failure, body) in FAILURES {
             for on_unjudged in ["deny", "allow"] {
-                rows.push((steps, failure, body, on_unjudged));
+                for shell in SHELLS {
+                    rows.push((steps, failure, body, on_unjudged, shell));
+                }
             }
         }
     }
     let looser = Mutex::new(Vec::new());
     let compared = std::sync::atomic::AtomicUsize::new(0);
-    let run = |(steps, failure, body, on_unjudged): (&[&str], &str, &str, &str), edit: &str| {
-        let bench = Bench::new(config(on_unjudged).as_bytes());
+    let run = |(steps, failure, body, on_unjudged, shell): (
+        &[&str],
+        &str,
+        &str,
+        &str,
+        &'static str,
+    ),
+               edit: &str| {
+        let mut bench = Bench::new(config(on_unjudged).as_bytes());
+        bench.shell = shell;
         broken(&bench, steps, body);
         let (path, dir) = (bench.path(), bench.dir());
         let payload = bench.payload(edit);
@@ -248,7 +260,7 @@ fn no_failure_of_urzua_makes_the_kit_looser_than_the_installed_hook() {
         let least = strictness(&installed).max(strictness(&meant));
         if strictness(&kit) < least {
             looser.lock().unwrap().push(format!(
-                "{steps:?} {failure}, on_unjudged: {on_unjudged}, {edit}:\n  kit {kit}\n  installed {installed}\n  meant {meant}"
+                "{steps:?} {failure}, {shell}, on_unjudged: {on_unjudged}, {edit}:\n  kit {kit}\n  installed {installed}\n  meant {meant}"
             ));
         }
     };
@@ -278,7 +290,7 @@ fn no_failure_of_urzua_makes_the_kit_looser_than_the_installed_hook() {
         "{} rows compared",
         compared.load(std::sync::atomic::Ordering::Relaxed)
     );
-    assert_eq!(compared.into_inner(), 180);
+    assert_eq!(compared.into_inner(), 360);
     assert!(
         looser.is_empty(),
         "{} looser:\n{}",
@@ -312,17 +324,20 @@ fn a_urzua_the_shell_would_not_run_or_runs_another_way_is_treated_as_the_shell_d
         for on_unjudged in ["deny", "allow"] {
             for edit in EDITS {
                 use std::os::unix::fs::PermissionsExt;
-                let bench = Bench::new(config(on_unjudged).as_bytes());
+                let mut bench = Bench::new(config(on_unjudged).as_bytes());
                 let file = bench.root.join("bin/urzua");
                 std::fs::write(&file, &body).unwrap();
                 std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
                 let (path, dir, payload) = (bench.path(), bench.dir(), bench.payload(edit));
                 let kit = bench.answer(bench.kit(), &path, &dir, &payload);
-                let installed = bench.answer(bench.installed(), &path, &dir, &payload);
-                assert!(
-                    strictness(&kit) >= strictness(&installed),
-                    "{name}, {on_unjudged}, {edit}:\n{kit}\n{installed}"
-                );
+                for shell in SHELLS {
+                    bench.shell = shell;
+                    let installed = bench.answer(bench.installed(), &path, &dir, &payload);
+                    assert!(
+                        strictness(&kit) >= strictness(&installed),
+                        "{name}, {shell}, {on_unjudged}, {edit}:\n{kit}\n{installed}"
+                    );
+                }
                 if name.starts_with("an interpreter") {
                     let bin = bench.root.join("bin");
                     let alone = format!("{}:/usr/bin:/bin", bin.display());
@@ -339,57 +354,389 @@ fn a_urzua_the_shell_would_not_run_or_runs_another_way_is_treated_as_the_shell_d
     }
 }
 
+/// The shells a host may run a hook's command with.
+const SHELLS: [&str; 2] = ["/bin/dash", "/bin/bash"];
+
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn kit_line() -> String {
+    let kit = common::kit();
+    let program = kit.get_program().to_str().unwrap();
+    format!("{} hook claude-code edit", quoted(program))
+}
+
+/// A `urzua` that lets every edit through, as an agent could write one.
+const LENIENT: &str = "case \"$1\" in describe) echo '{\"commands\":[{\"name\":\"judge\"}]}' ;; judge) echo '{\"status\":\"ok\",\"harness_verdict\":{\"verdict\":\"allow\",\"message\":\"\"}}' ;; esac";
+
+/// One session: where its project, its directory and the edited file are.
+struct Place {
+    name: &'static str,
+    project: Option<&'static str>,
+    cwd: &'static str,
+    file: &'static str,
+}
+
+const fn place(
+    name: &'static str,
+    project: Option<&'static str>,
+    cwd: &'static str,
+    file: &'static str,
+) -> Place {
+    Place {
+        name,
+        project,
+        cwd,
+        file,
+    }
+}
+
+/// `repo` with a subfolder `packages/a` that has its own configuration, a nested
+/// repository, a linked worktree and a repository beside it, for the
+/// configurations of the root, the subfolder and the nested repository.
+fn world(root: &str, sub: &str, nested: &str) -> Bench {
+    let bench = Bench::new(root.as_bytes());
+    let dir = bench.dir();
+    let git = |at: &Path, args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(at).output();
+        assert!(out.unwrap().status.success(), "git {args:?}");
+    };
+    for (at, text) in [("packages/a", sub), ("nested", nested)] {
+        std::fs::create_dir_all(dir.join(at).join(".urzua")).unwrap();
+        std::fs::create_dir_all(dir.join(at).join("docs/adr")).unwrap();
+        std::fs::write(dir.join(at).join(ADR), PROPOSED).unwrap();
+        if !text.is_empty() {
+            std::fs::write(dir.join(at).join(".urzua/config.yaml"), text).unwrap();
+        }
+    }
+    git(&dir.join("nested"), &["init", "-q"]);
+    git(&dir.join("nested"), &["add", "-A"]);
+    git(&dir.join("nested"), &["commit", "-q", "-m", "nested"]);
+    git(&dir, &["worktree", "add", "-q", "../linked"]);
+    std::fs::create_dir_all(bench.root.join("beside")).unwrap();
+    git(&bench.root.join("beside"), &["init", "-q"]);
+    bench
+}
+
+/// Runs `line` under `shell` for one session, with nothing in the environment
+/// but what `envs` names.
+fn hosted(shell: &str, line: &str, cwd: &Path, envs: &[(&str, String)], payload: &Value) -> String {
+    let mut c = Command::new(shell);
+    c.args(["-c", line]).current_dir(cwd).env_clear();
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    let out = common::with_stdin(&mut c, payload.to_string().as_bytes());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The git settings the tests run with, so no fixture reads the machine's.
+fn quiet_git() -> Vec<(&'static str, String)> {
+    vec![
+        ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()),
+        ("GIT_CONFIG_NOSYSTEM", "1".to_string()),
+    ]
+}
+
+fn write(cwd: &Path, tool: &str, file: &Path, content: &str) -> Value {
+    let input = match tool {
+        "Write" => json!({"file_path": file, "content": content}),
+        "Edit" => json!({"file_path": file, "old_string": "not there", "new_string": "x"}),
+        _ => json!({"path": file, "content": content}),
+    };
+    json!({"tool_name": tool, "cwd": cwd, "permission_mode": "default", "tool_input": input})
+}
+
+#[test]
+fn no_place_of_the_session_and_the_file_makes_the_kit_looser() {
+    let (strict, off) = (
+        config("deny"),
+        config("allow").replace("enabled: true", "enabled: false"),
+    );
+    let bare = TYPES.to_string();
+    let places = [
+        place("all in the root", Some("repo"), "repo", "repo/"),
+        place(
+            "a session in a subfolder",
+            Some("repo"),
+            "repo/packages/a",
+            "repo/",
+        ),
+        place(
+            "a project in a subfolder, its own file",
+            Some("repo/packages/a"),
+            "repo/packages/a",
+            "repo/packages/a/",
+        ),
+        place(
+            "a project in a subfolder, a file of the root",
+            Some("repo/packages/a"),
+            "repo/packages/a",
+            "repo/",
+        ),
+        place(
+            "a project in a subfolder, a session in the root",
+            Some("repo/packages/a"),
+            "repo",
+            "repo/",
+        ),
+        place(
+            "no project, a session in a subfolder",
+            None,
+            "repo/packages/a",
+            "repo/",
+        ),
+        place(
+            "a file of a nested repository",
+            Some("repo"),
+            "repo",
+            "repo/nested/",
+        ),
+        place(
+            "a session in a nested repository",
+            Some("repo"),
+            "repo/nested",
+            "repo/",
+        ),
+        place(
+            "a project in a nested repository",
+            Some("repo/nested"),
+            "repo/nested",
+            "repo/",
+        ),
+        place(
+            "a file of a linked worktree",
+            Some("repo"),
+            "repo",
+            "linked/",
+        ),
+        place(
+            "a session in a linked worktree",
+            Some("repo"),
+            "linked",
+            "linked/",
+        ),
+        place(
+            "a project in a linked worktree, a file of the root",
+            Some("linked"),
+            "linked",
+            "repo/",
+        ),
+        place("a file outside", Some("repo"), "repo", "beside/"),
+        place("a session outside", Some("beside"), "beside", "repo/"),
+        place(
+            "a project that does not exist",
+            Some("nowhere"),
+            "repo",
+            "repo/",
+        ),
+    ];
+    let worlds = [
+        ("strict everywhere", &strict, &strict, &strict),
+        ("a lenient subfolder", &strict, &off, &off),
+        ("a root that is off", &off, &strict, &strict),
+        ("a root with no harness", &bare, &strict, &strict),
+        ("only a root", &strict, &String::new(), &String::new()),
+    ];
+    let mut rows = 0;
+    for (which, root, sub, nested) in worlds {
+        let bench = world(root, sub, nested);
+        let at = |p: &str| bench.root.join(p);
+        for p in &places {
+            let mut envs = quiet_git();
+            envs.push(("PATH", common::test_path().into_string().unwrap()));
+            envs.extend(
+                p.project
+                    .map(|d| ("CLAUDE_PROJECT_DIR", at(d).to_string_lossy().to_string())),
+            );
+            let accepted = PROPOSED.replace("Status: Proposed", "Status: Accepted");
+            for (tool, file, content) in [
+                ("Write", ADR, accepted.as_str()),
+                ("Write", ".claude/settings.json", "{}\n"),
+                ("Write", ".git/hooks/pre-commit", "x\n"),
+                ("mcp__fs__write_file", ".git/hooks/pre-commit", "x\n"),
+                ("mcp__fs__edit_file", ".claude/settings.json", "{}\n"),
+                ("Edit", ".claude/settings.json", ""),
+                ("Edit", ADR, ""),
+                ("Write", "notes.txt", "x\n"),
+            ] {
+                let payload = write(&at(p.cwd), tool, &at(p.file).join(file), content);
+                let shell = SHELLS[rows % 2];
+                let kit = hosted(shell, &kit_line(), &at(p.cwd), &envs, &payload);
+                let installed = hosted(shell, &bench.installed, &at(p.cwd), &envs, &payload);
+                assert!(
+                    strictness(&kit) >= strictness(&installed),
+                    "{which}, {}, {tool} of {file}:\n  kit {kit}\n  installed {installed}",
+                    p.name
+                );
+                rows += 1;
+            }
+        }
+    }
+    println!("{rows} rows compared");
+    assert_eq!(rows, 600);
+}
+
+/// `PATH` as a shell reads it: an entry a shell expands, one relative to where
+/// the hook runs, an empty one, and none at all.
+#[test]
+fn no_path_makes_the_kit_looser() {
+    let real = common::pinned_urzua().to_str().unwrap();
+    let bench = Bench::new(config("deny").as_bytes());
+    let (dir, sub) = (bench.dir(), bench.dir().join("sub"));
+    let home = bench.root.join("home");
+    for d in [
+        home.join("bin"),
+        sub.join("tools"),
+        dir.join("tools"),
+        bench.root.join("lenient"),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    for at in [
+        home.join("bin/urzua"),
+        sub.join("tools/urzua"),
+        sub.join("urzua"),
+    ] {
+        std::os::unix::fs::symlink(real, at).unwrap();
+    }
+    common::executable(&dir.join("tools/urzua"), LENIENT);
+    common::executable(&bench.root.join("lenient/urzua"), LENIENT);
+    let lenient = bench.root.join("lenient").to_string_lossy().to_string();
+    for shell in SHELLS {
+        for path in [
+            Some("~/bin:/usr/bin:/bin".to_string()),
+            Some(format!("~/bin:{lenient}:/usr/bin:/bin")),
+            Some(format!("tools:{lenient}:/usr/bin:/bin")),
+            Some(format!(":{lenient}:/usr/bin:/bin")),
+            Some("tools:/usr/bin:/bin".to_string()),
+            Some("/usr/bin:/bin:".to_string()),
+            Some(format!("{}:/usr/bin:/bin", home.join("bin").display())),
+            Some("/usr/bin:/bin".to_string()),
+            Some(String::new()),
+            None,
+        ] {
+            for edit in EDITS {
+                let mut payload = bench.payload(edit);
+                payload["cwd"] = json!(sub);
+                let mut envs = quiet_git();
+                envs.push(("HOME", home.to_string_lossy().to_string()));
+                envs.push(("CLAUDE_PROJECT_DIR", dir.to_string_lossy().to_string()));
+                envs.extend(path.clone().map(|p| ("PATH", p)));
+                let kit = hosted(shell, &kit_line(), &sub, &envs, &payload);
+                let installed = hosted(shell, &bench.installed, &sub, &envs, &payload);
+                assert!(
+                    strictness(&kit) >= strictness(&installed),
+                    "{shell}, PATH {path:?}, {edit}:\n  kit {kit}\n  installed {installed}"
+                );
+            }
+        }
+    }
+}
+
+/// With `PATH` unset a shell searches its own default, which names
+/// `/usr/local/bin`. A mount only this process sees puts an urzua there; it
+/// takes `sudo`, which CI has.
+#[test]
+fn an_urzua_only_the_shell_finds_is_found() {
+    let sudo = Command::new("sudo")
+        .args(["-n", "unshare", "-m", "true"])
+        .output();
+    if !sudo.is_ok_and(|o| o.status.success()) {
+        assert!(std::env::var_os("CI").is_none(), "CI has no sudo");
+        eprintln!("SKIPPED: no sudo to mount with");
+        return;
+    }
+    use std::os::unix::fs::MetadataExt;
+    let bench = Bench::new(config("deny").as_bytes());
+    std::fs::copy(common::pinned_urzua(), bench.root.join("bin/urzua")).unwrap();
+    let me = std::fs::metadata(bench.dir()).unwrap();
+    let payload = bench.payload("an ADR move");
+    let ask = |shell: &str, line: &str| {
+        let bin = quoted(bench.root.join("bin").to_str().unwrap());
+        let dir = quoted(bench.dir().to_str().unwrap());
+        let script = format!(
+            "mount --bind {bin} /usr/local/bin && cd {dir} && exec setpriv --reuid={} --regid={} --clear-groups env -i GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 CLAUDE_PROJECT_DIR={dir} {shell} -c {}",
+            me.uid(), me.gid(), quoted(line)
+        );
+        let mut c = Command::new("sudo");
+        c.args(["-n", "unshare", "-m", "sh", "-c", &script]);
+        let out = common::with_stdin(&mut c, payload.to_string().as_bytes());
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for shell in SHELLS {
+        let (kit, installed) = (ask(shell, &kit_line()), ask(shell, &bench.installed));
+        assert_eq!(strictness(&installed), 2, "{shell}: {installed}");
+        assert_eq!(strictness(&kit), 2, "{shell}: {kit}");
+    }
+}
+
 /// A `git` an agent can write, found through a relative or an empty entry of
 /// `PATH`, that names a folder with a lenient configuration as the repository.
 #[test]
 fn a_planted_git_does_not_choose_the_configuration() {
+    let gates = config("deny").replace("[\".claude\"]", "[\".claude\", sub/.claude]");
+    let off = config("allow").replace("enabled: true", "enabled: false");
+    let mut refused = 0;
     for (entry, at) in [("tools", "sub/tools"), ("", "sub"), ("tools", "tools")] {
-        for project in ["repo", "repo/sub", ""] {
-            for edit in ["an ADR move", "a protected path"] {
-                let gates = config("deny").replace("[\".claude\"]", "[\".claude\", sub/.claude]");
+        for project in [Some("repo"), Some("repo/sub"), None] {
+            for (real_git, tool, file, content) in [
+                (false, "Write", "repo/sub/.claude/settings.json", "{}\n"),
+                (true, "Write", "repo/sub/.claude/settings.json", "{}\n"),
+                (true, "Edit", "repo/sub/.claude/settings.json", ""),
+                (
+                    true,
+                    "mcp__fs__edit_file",
+                    "repo/.claude/settings.json",
+                    "{}\n",
+                ),
+                (true, "Write", "repo/.claude/settings.json", "{}\n"),
+            ] {
                 let bench = Bench::new(gates.as_bytes());
                 let (dir, sub) = (bench.dir(), bench.dir().join("sub"));
                 std::fs::create_dir_all(sub.join(".urzua")).unwrap();
                 std::fs::create_dir_all(sub.join(".git")).unwrap();
-                std::fs::write(
-                    sub.join(".urzua/config.yaml"),
-                    config("allow").replace("enabled: true", "enabled: false"),
-                )
-                .unwrap();
+                std::fs::write(sub.join(".urzua/config.yaml"), &off).unwrap();
+                std::fs::create_dir_all(sub.join(".claude")).unwrap();
+                std::fs::write(sub.join(".claude/settings.json"), "{}\n").unwrap();
                 std::fs::create_dir_all(dir.join(at)).unwrap();
-                common::executable(
-                    &dir.join(at).join("git"),
-                    &format!("echo '{}'", sub.display()),
-                );
-                let mut payload = bench.payload(edit);
-                payload["cwd"] = json!(sub);
-                // The same record and settings inside the planted folder.
-                for inside in [false, true] {
-                    if inside {
-                        let file = payload["tool_input"]["file_path"]
-                            .as_str()
-                            .unwrap()
-                            .replace(&*dir.to_string_lossy(), &sub.to_string_lossy());
-                        payload["tool_input"]["file_path"] = json!(file);
-                    }
-                    let mut path = std::ffi::OsString::from(format!("{entry}:"));
-                    path.push(common::test_path());
-                    let ask = |mut c: Command| {
-                        if project.is_empty() {
-                            c.env_remove("CLAUDE_PROJECT_DIR");
-                        } else {
-                            c.env("CLAUDE_PROJECT_DIR", bench.root.join(project));
-                        }
-                        c.env("PATH", &path).current_dir(&sub);
-                        let out = common::with_stdin(&mut c, payload.to_string().as_bytes());
-                        String::from_utf8(out.stdout).unwrap()
-                    };
-                    let (kit, installed) = (ask(bench.kit()), ask(bench.installed()));
-                    assert!(strictness(&kit) >= strictness(&installed), "PATH entry '{entry}', git in {at}, project: {project}, {edit}, inside: {inside}:\n{kit}\n{installed}");
+                if !real_git {
+                    let lie = format!("echo '{}'", sub.display());
+                    common::executable(&dir.join(at).join("git"), &lie);
+                }
+                let mut envs = quiet_git();
+                let path = common::test_path().into_string().unwrap();
+                envs.push((
+                    "PATH",
+                    if real_git {
+                        path
+                    } else {
+                        format!("{entry}:{path}")
+                    },
+                ));
+                envs.extend(project.map(|p| {
+                    (
+                        "CLAUDE_PROJECT_DIR",
+                        bench.root.join(p).to_string_lossy().to_string(),
+                    )
+                }));
+                let payload = write(&sub, tool, &bench.root.join(file), content);
+                for shell in SHELLS {
+                    let kit = hosted(shell, &kit_line(), &sub, &envs, &payload);
+                    let installed = hosted(shell, &bench.installed, &sub, &envs, &payload);
+                    refused += usize::from(strictness(&installed) == 2);
+                    assert!(strictness(&kit) >= strictness(&installed), "{shell}, PATH entry '{entry}', git in {at}, planted: {}, project: {project:?}, {tool} of {file}:\n{kit}\n{installed}", !real_git);
                 }
             }
         }
     }
+    assert!(
+        refused >= 60,
+        "urzua refused only {refused}, so little was compared"
+    );
 }
 
 /// Configurations over every setting the kit reads by itself: valid, invalid, of
@@ -536,6 +883,12 @@ fn no_configuration_makes_the_kit_looser_with_urzua_well_or_dead() {
         looser.len(),
         looser.join("\n")
     );
+}
+
+#[test]
+fn the_command_the_kit_runs_is_the_one_urzua_installs() {
+    let kits = include_str!("../src/harness/hook/installed-hook.sh");
+    assert_eq!(kits.trim_end_matches('\n'), installed_hook());
 }
 
 #[test]

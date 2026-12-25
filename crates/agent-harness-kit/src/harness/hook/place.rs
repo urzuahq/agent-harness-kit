@@ -3,74 +3,86 @@
 //! no gate is read here; those are urzua's.
 
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::time::Instant;
 
 use yaml_serde::Value;
 
-use super::urzua::run;
-
 const CONFIG: &str = ".urzua/config.yaml";
 
-/// Variables that point git, and so urzua, at another repository.
-const STEERING: [&str; 10] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_NAMESPACE",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-];
-
+/// Whether the environment may point git, and so urzua, at another repository or
+/// configuration: any `GIT_` variable but those that name a person, a program to
+/// show or ask with, or the machine's own configuration files.
 pub fn git_is_steered() -> bool {
-    STEERING.iter().any(|v| std::env::var_os(v).is_some())
+    const HARMLESS: [&str; 8] = [
+        "GIT_ASKPASS",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_EDITOR",
+        "GIT_PAGER",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_SSH_COMMAND",
+        "GIT_TERMINAL_PROMPT",
+    ];
+    std::env::vars_os().any(|(name, _)| {
+        let name = name.to_string_lossy();
+        name.starts_with("GIT_")
+            && !name.starts_with("GIT_AUTHOR_")
+            && !name.starts_with("GIT_COMMITTER_")
+            && !HARMLESS.contains(&&*name)
+    })
 }
 
-/// The repository of `dir`, as `urzua judge` finds it (the nearest directory at
-/// or above with a `.git`) and as git does, which urzua's gates ask. `None` when
-/// the two differ.
-fn repository(dir: &Path, deadline: Instant) -> Option<PathBuf> {
-    let dir = dir.canonicalize().ok()?;
-    let nearest = dir.ancestors().find(|d| d.join(".git").exists())?;
-    let mut git = Command::new("git");
-    git.args(["-c", "safe.directory=*", "rev-parse", "--show-toplevel"])
-        .current_dir(&dir);
-    let out = run(&mut git, b"", deadline).ok()?;
-    let top = String::from_utf8(out.stdout).ok()?;
-    let same = out.code == 0 && Path::new(top.trim_end_matches('\n')) == nearest;
-    same.then(|| nearest.to_path_buf())
-}
-
-/// The project the host names for the session, when it holds a configuration.
-/// `Unnamed` leaves it to the directory the hook runs in.
+/// The project the host names for the session.
 pub enum Project {
     Named(PathBuf),
-    Ungoverned,
-    Unnamed,
+    /// None, or a directory with no configuration, which urzua ignores.
+    None,
+    /// A name urzua may read another way: with `..`, or not UTF-8.
+    Unclear(PathBuf),
 }
 
 pub fn project() -> Project {
     let Some(named) = std::env::var_os(super::PROJECT_ENV).filter(|v| !v.is_empty()) else {
-        return Project::Unnamed;
+        return Project::None;
     };
-    match std::path::absolute(named) {
-        Ok(d) if d.join(CONFIG).is_file() => Project::Named(d),
-        _ => Project::Ungoverned,
+    let dir = std::path::absolute(&named).unwrap_or_default();
+    let dots = dir.components().any(|c| c == Component::ParentDir);
+    if dots || named.to_str().is_none() {
+        Project::Unclear(dir)
+    } else if dir.join(CONFIG).is_file() {
+        Project::Named(dir)
+    } else {
+        Project::None
     }
 }
 
-/// The one repository the session works in, when every directory it names is in
-/// it and it holds a configuration.
-pub fn session_root(dirs: &[PathBuf], deadline: Instant) -> Option<PathBuf> {
-    let root = repository(dirs.first()?, deadline)?;
-    let same = dirs[1..]
+/// Whether a variable names a directory or file of configuration by a relative
+/// path, which is another file in each directory a program runs in.
+pub fn homes_are_relative() -> bool {
+    ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"]
         .iter()
-        .all(|d| d == &dirs[0] || repository(d, deadline).as_ref() == Some(&root));
-    (same && root.join(CONFIG).is_file()).then_some(root)
+        .filter_map(std::env::var_os)
+        .any(|v| !v.is_empty() && !Path::new(&v).is_absolute())
+}
+
+/// The one repository of the session and of the file, when there is one: the
+/// nearest `.git` at or above each of `dirs` and the file, as written and with
+/// links followed, is the same, and its configuration is the only one at or above
+/// any of them. urzua looks for a repository in more ways than one, and only then
+/// do they all find this one.
+pub fn one_repository(dirs: &[PathBuf], file: &Path) -> Option<PathBuf> {
+    let mut starts = vec![file.to_path_buf(), follow(file)?];
+    for d in dirs {
+        starts.push(d.canonicalize().ok()?);
+    }
+    let nearest = |p: &PathBuf| {
+        p.ancestors()
+            .find(|a| is_there(&a.join(".git")))
+            .map(Path::to_path_buf)
+    };
+    let root = nearest(&starts[0])?;
+    let one = starts.iter().all(|s| nearest(s).as_ref() == Some(&root));
+    let only = configurations(dirs, &root, &[file.to_str()?])? == [root.join(CONFIG)];
+    (one && only).then_some(root)
 }
 
 /// `path` relative to `root`, when it is written plainly inside it.
@@ -151,9 +163,9 @@ pub fn configurations(dirs: &[PathBuf], base: &Path, paths: &[&str]) -> Option<V
 }
 
 /// Whether anything has this name, one the user may not look at included.
-fn is_there(config: &Path) -> bool {
+fn is_there(name: &Path) -> bool {
     use std::io::ErrorKind::{NotADirectory, NotFound};
-    match config.symlink_metadata() {
+    match name.symlink_metadata() {
         Ok(_) => true,
         Err(e) => !matches!(e.kind(), NotFound | NotADirectory),
     }

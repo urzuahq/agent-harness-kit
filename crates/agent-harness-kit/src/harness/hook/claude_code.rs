@@ -242,11 +242,6 @@ pub fn context(message: &str) -> String {
     answer(vec![pre_tool_use(vec![("additionalContext", s(message))])])
 }
 
-/// A message for the person alone; the edit goes through.
-pub fn system_message(message: &str) -> String {
-    answer(vec![("systemMessage", s(message))])
-}
-
 /// What an answer in Claude Code's format decides, in neutral words.
 pub fn decision(stdout: &[u8]) -> &'static str {
     let doc: serde_json::Value = serde_json::from_slice(stdout).unwrap_or_default();

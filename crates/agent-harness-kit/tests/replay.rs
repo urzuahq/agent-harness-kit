@@ -291,7 +291,7 @@ fn the_payloads_of_urzuas_own_tests_get_the_same_answer() {
 }
 
 /// The least the captured payloads must come to: examined, judged, on records.
-const CAPTURED_FLOORS: [usize; 3] = [380, 170, 70];
+const CAPTURED_FLOORS: [usize; 3] = [380, 160, 65];
 
 /// The directories of urzua's record types.
 const RECORDS: [&str; 7] = [

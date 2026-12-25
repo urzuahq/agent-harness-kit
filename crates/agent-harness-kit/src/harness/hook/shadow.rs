@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::claude_code::{anonymous, decision};
-use super::urzua::{self, Fail, Urzua};
-use super::{answers, guarded, log, overridden, Hook, LOG_ENV};
+use super::urzua::{self, answers, Fail, Relayed};
+use super::{guarded, log, overridden, Hook, LOG_ENV};
 
 /// What the kit's process may take beyond the hook's time to start, print its
 /// refusal and end.
@@ -39,8 +39,6 @@ pub fn compare(file: &Path, payload: &[u8]) {
         Some("an override is set")
     } else if hook.as_ref().is_some_and(Hook::path_judge) {
         Some("a protected-paths judge is configured")
-    } else if Urzua::find(Instant::now()).is_none() {
-        Some("urzua is not on PATH")
     } else {
         None
     };
@@ -66,7 +64,14 @@ pub fn compare(file: &Path, payload: &[u8]) {
         .as_ref()
         .map_or(Value::Null, |k| k.log["record"].clone());
     let started = Instant::now();
-    let own = own(&payload, started + budget);
+    let own = match urzua::relay(&payload, started + budget) {
+        Ok(Relayed::Answered(out)) => Some(out),
+        Ok(Relayed::Missing(_)) => {
+            line["skipped"] = json!("urzua is not on PATH");
+            return log::append(file, "not compared", line);
+        }
+        _ => None,
+    };
     line["urzua"] = match &own {
         Some(out) => json!({"decision": decision(out), "ms": millis(started)}),
         None => json!({"failed": "urzua's own hook gave no answer", "ms": millis(started)}),
@@ -129,11 +134,6 @@ fn kit(file: &Path, payload: &[u8], deadline: Instant) -> Result<Kit, String> {
         stdout: out.stdout,
         log,
     })
-}
-
-fn own(payload: &[u8], deadline: Instant) -> Option<Vec<u8>> {
-    let out = Urzua::find(deadline)?.own_hook(payload).ok()?;
-    (out.code == 0 && answers(&out.stdout)).then_some(out.stdout)
 }
 
 fn millis(since: Instant) -> Value {

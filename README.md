@@ -62,15 +62,16 @@ override, with a configured path judge, or with no urzua on `PATH`.
 
 ## What still goes through urzua's own hook
 
-The kit hands these edits, unchanged, to `urzua harness hook claude-code edit` and passes its answer
-on byte for byte:
+The kit hands these edits, unchanged, to the command `urzua harness install` writes for the hook, and
+passes its answer on byte for byte:
 
 - an edit with an override set (`URZUA_HOOK_OVERRIDE`);
 - a gated status move where the host shows no prompt and the person is asked through the agent's
   question tool instead;
 - an MCP call that is not one whole-file write, or is too large;
 - a file outside the session's repository, or a path with `..`;
-- any edit while `PATH` has an entry that is not absolute;
+- any edit while it takes a shell to say which urzua runs, as with a `PATH` entry that is not absolute;
+- a session or a file in a subfolder with its own configuration, a nested repository or a linked worktree;
 - a call the kit finds no file in, such as an MCP tool that reads;
 - an edit the kit cannot work out, such as one whose old text is not in the file;
 - a payload, or a configuration, that cannot be read;
@@ -84,7 +85,7 @@ are still urzua's.
 
 | Case | What happens |
 |---|---|
-| No executable urzua on `PATH` | The edit goes ahead with a `not-run` report, as with urzua's own hook. CI still judges the change. |
+| No urzua is found | What urzua's installed hook does: the edit goes ahead with a `not-run` report. CI still judges the change. |
 | The urzua found says it is older than 0.4.28 | The edit is refused, naming that urzua, its version and the version needed. |
 | `urzua describe` or `urzua judge` fails in any way | urzua's own hook decides. |
 | That hook gives no answer either | The configuration decides: refused unless every configuration that governs the edit surely lets an unjudged edit through (`on_unjudged`), else let through with a message. |

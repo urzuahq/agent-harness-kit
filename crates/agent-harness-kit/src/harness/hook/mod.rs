@@ -20,7 +20,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 
 use claude_code::{Call, Edit, Payload};
-use urzua::{Fail, Kind, Urzua};
+use urzua::{Fail, Kind, Relayed, Urzua};
 
 pub use claude_code::PROJECT_ENV;
 pub const LOG_ENV: &str = "AGENT_HARNESS_KIT_LOG";
@@ -133,9 +133,13 @@ fn failed(why: &'static str, stdout: String) -> Answer {
 
 struct Hook {
     payload: Payload,
-    /// The session's directories: its project, or the hook's own where the host
-    /// names none, and the payload's.
+    /// The session's directories: its project where the host names one with a
+    /// configuration, the hook's own, and the payload's.
     dirs: Vec<PathBuf>,
+    /// Whether urzua surely reads the project the same way.
+    clear: bool,
+    /// The directory a relative path is read from.
+    base: PathBuf,
     /// How long the host lets the hook take, less the margin.
     budget: Duration,
     deadline: Instant,
@@ -146,26 +150,25 @@ impl Hook {
         let started = Instant::now();
         let payload = claude_code::read(payload);
         let here = std::env::current_dir().unwrap_or_default();
-        let mut dirs = match place::project() {
-            place::Project::Named(d) => vec![d],
-            place::Project::Unnamed => vec![here.clone()],
-            place::Project::Ungoverned => Vec::new(),
+        let (project, clear) = match place::project() {
+            place::Project::Named(d) => (d, true),
+            place::Project::None => (here.clone(), true),
+            place::Project::Unclear(d) => (d, false),
         };
-        let budget = budget(dirs.first().unwrap_or(&here), started);
-        dirs.extend(payload.cwd.iter().map(PathBuf::from));
+        let budget = match payload.call {
+            Call::Nothing => Duration::from_secs(TIMEOUT - MARGIN),
+            _ => budget(&project, started),
+        };
+        let cwd = payload.cwd.as_ref().map(PathBuf::from);
+        let base = cwd.unwrap_or_else(|| project.clone());
         Hook {
             payload,
-            dirs,
+            dirs: vec![project, here, base.clone()],
+            clear,
+            base,
             budget,
             deadline: started + budget,
         }
-    }
-
-    /// The directory a relative path is read from.
-    fn base(&self) -> PathBuf {
-        let last = self.dirs.last().cloned();
-        last.or_else(|| std::env::current_dir().ok())
-            .unwrap_or_default()
     }
 
     fn tool(&self) -> Option<&str> {
@@ -198,27 +201,18 @@ impl Hook {
     }
 
     fn path_judge(&self) -> bool {
-        place::path_judge(&self.dirs, &self.base(), &self.paths())
+        place::path_judge(&self.dirs, &self.base, &self.paths())
     }
 
     fn unjudged(&self) -> place::Unjudged {
-        let mut dirs = self.dirs.clone();
-        dirs.extend(std::env::current_dir());
-        place::unjudged(&dirs, &self.base(), &self.paths())
-    }
-
-    fn governed(&self) -> bool {
-        self.unjudged() != place::Unjudged::NotGoverned
+        place::unjudged(&self.dirs, &self.base, &self.paths())
     }
 
     fn answer(&self, payload: &[u8]) -> Answer {
         if self.writes_nothing() {
             return own("the tool is not one that edits", String::new());
         }
-        let Some(urzua) = Urzua::find(self.deadline) else {
-            return self.absent();
-        };
-        self.ask_urzua(&urzua, payload).unwrap_or_else(|_| {
+        self.ask_urzua(payload).unwrap_or_else(|_| {
             failed(
                 "the deadline passed",
                 claude_code::deny("urzua did not answer in time, so nobody judged this edit and it is refused. Try the edit again."),
@@ -226,44 +220,41 @@ impl Hook {
         })
     }
 
-    /// There is no urzua to run: the edit goes ahead with a report (urzua
-    /// ADR-114), and says nothing where no configuration governs it.
-    fn absent(&self) -> Answer {
-        if !self.governed() {
-            return own("no configuration governs the edit", String::new());
-        }
-        let report = crate::cli::not_run("environment", "urzua harness: the editor hook could NOT run (urzua is not on PATH), so this edit was NOT judged and goes ahead; CI will judge the change. Install or upgrade urzua, then run: urzua harness status");
-        failed(
-            "urzua is not on PATH",
-            claude_code::system_message(&report.to_string()),
-        )
-    }
-
-    /// The answer of `judge` or of urzua's own hook. Whatever fails before that
-    /// hook, the hook is asked; the one error is a deadline that passed.
-    fn ask_urzua(&self, urzua: &Urzua, payload: &[u8]) -> Result<Answer, PastDeadline> {
-        let why = match self.whole_file() {
-            Err(why) if self.names_no_file() => why,
-            whole => match urzua.kind() {
+    /// The answer of `judge`, or of the command urzua's installed hook runs, which
+    /// is asked whenever `judge` cannot be or gives none; the one error is a
+    /// deadline that passed.
+    fn ask_urzua(&self, payload: &[u8]) -> Result<Answer, PastDeadline> {
+        let why = match (self.whole_file(), Urzua::plain(self.deadline)) {
+            (Err(why), _) if self.names_no_file() => why,
+            (_, None) => "it takes a shell to say which urzua runs",
+            (whole, Some(urzua)) => match urzua.kind() {
                 Err(_) => return Err(PastDeadline),
-                Ok(Kind::TooOld(version)) => return Ok(self.too_old(urzua.path(), &version)),
+                Ok(Kind::TooOld(version)) if self.unjudged() != place::Unjudged::NotGoverned => {
+                    return Ok(too_old(&urzua.path, &version))
+                }
+                Ok(Kind::TooOld(_)) => "no configuration governs the edit",
                 Ok(Kind::Unknown) => "urzua describe did not say what it can do",
-                Ok(Kind::Judges) => match whole.map(|w| self.judged(urzua, w)) {
+                Ok(Kind::Judges) => match whole.map(|w| self.judged(&urzua, w)) {
                     Ok(Ok(answer)) => return Ok(answer),
                     Ok(Err(NoAnswer::PastDeadline)) => return Err(PastDeadline),
                     Ok(Err(NoAnswer::Because(why))) | Err(why) => why,
                 },
             },
         };
-        match urzua.own_hook(payload) {
-            Ok(out) if out.code == 0 && answers(&out.stdout) => Ok(Answer {
+        let relayed = urzua::relay(payload, self.deadline).map_err(|_| PastDeadline)?;
+        Ok(match relayed {
+            Relayed::Answered(stdout) => Answer {
                 route: "urzua-harness",
-                stdout: out.stdout,
+                stdout,
                 ..own(why, String::new())
-            }),
-            Err(Fail::TimedOut) => Err(PastDeadline),
-            _ => Ok(self.no_verdict()),
-        }
+            },
+            Relayed::Missing(stdout) => Answer {
+                route: "urzua-harness",
+                stdout,
+                ..failed("urzua is not on PATH", String::new())
+            },
+            Relayed::Failed => self.no_verdict(),
+        })
     }
 
     /// There is an urzua, and neither `judge` nor its own hook gave a verdict: the
@@ -282,20 +273,6 @@ impl Hook {
         failed("urzua gave no verdict", stdout)
     }
 
-    fn too_old(&self, path: &Path, version: &str) -> Answer {
-        if !self.governed() {
-            return own("no configuration governs the edit", String::new());
-        }
-        own(
-            "urzua is too old",
-            claude_code::deny(&format!(
-                "The urzua found first on PATH, {} (version {version}), cannot judge an edit for agent-harness-kit, which needs {} or later. Ask a person to update it or put a newer urzua first on PATH.",
-                path.display(),
-                urzua::NEEDED
-            )),
-        )
-    }
-
     /// The edit as `urzua judge` can take it, or why it cannot.
     fn whole_file(&self) -> Result<Whole<'_>, &'static str> {
         let edit = match &self.payload.call {
@@ -309,11 +286,11 @@ impl Hook {
         if place::git_is_steered() {
             return Err("the environment points git at a repository");
         }
-        if !urzua::path_is_absolute() {
-            return Err("PATH has an entry that is not absolute");
+        if !self.clear || place::homes_are_relative() {
+            return Err("the environment names a directory urzua may read another way");
         }
-        let root = place::session_root(&self.dirs, self.deadline)
-            .ok_or("the session is not in one governed repository")?;
+        let root = place::one_repository(&self.dirs, Path::new(&edit.path))
+            .ok_or("the session and the file are not in one repository with one configuration")?;
         let rel = place::inside(&root, &edit.path)
             .ok_or("the file is not written plainly inside the session's repository")?;
         let settings = place::settings(&root).ok_or("the configuration cannot be read")?;
@@ -349,6 +326,17 @@ impl Hook {
     }
 }
 
+fn too_old(path: &Path, version: &str) -> Answer {
+    own(
+        "urzua is too old",
+        claude_code::deny(&format!(
+            "The urzua found first on PATH, {} (version {version}), cannot judge an edit for agent-harness-kit, which needs {} or later. Ask a person to update it or put a newer urzua first on PATH.",
+            path.display(),
+            urzua::NEEDED
+        )),
+    )
+}
+
 struct PastDeadline;
 
 /// Why `judge` gave the host no answer.
@@ -364,14 +352,9 @@ enum NoAnswer {
 fn budget(dir: &Path, started: Instant) -> Duration {
     let default = Duration::from_secs(TIMEOUT - MARGIN);
     let named = dir.ancestors().any(place::names_a_timeout);
-    let urzua = Urzua::find(started + default).filter(|_| named);
+    let urzua = Urzua::plain(started + default).filter(|_| named);
     let read = urzua.and_then(|u| u.hook_timeout(dir));
     read.map_or(default, |s| Duration::from_secs(s.saturating_sub(MARGIN)))
-}
-
-/// Whether a hook's stdout is one: nothing, or one JSON object.
-fn answers(stdout: &[u8]) -> bool {
-    stdout.is_empty() || serde_json::from_slice::<Value>(stdout).is_ok_and(|v| v.is_object())
 }
 
 /// One edit `urzua judge` can take.

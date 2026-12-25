@@ -243,9 +243,9 @@ fn what_judge_cannot_answer_is_relayed_byte_for_byte() {
         (repo.call("Edit", json!({"file_path": repo.dir().join("notes.txt"), "old_string": "zzz", "new_string": "y"})), "an old_string is not in the file"),
         (repo.call("mcp__fs__edit_file", json!({"path": repo.dir().join(".claude/settings.json"), "content": "x"})), "not one whole-file write"),
         (repo.call("mcp__fs__write_files", json!({"files": [{"path": repo.dir().join("a"), "content": "x"}, {"path": repo.dir().join("b"), "content": "x"}]})), "not one whole-file write"),
-        (elsewhere, "not written plainly inside"),
-        (dotted, "not written plainly inside"),
-        (moved, "not in one governed repository"),
+        (elsewhere, "not in one repository"),
+        (dotted, "not in one repository"),
+        (moved, "not in one repository"),
     ] {
         let (out, line) = repo.hook(&payload);
         assert_eq!(line["route"], "urzua-harness", "{line}");
@@ -345,7 +345,7 @@ fn without_urzua_the_edit_goes_ahead_with_a_not_run_report() {
     let (out, line) = repo.hook_as(c, payload.to_string().as_bytes());
     assert_eq!(
         (&line["route"], &line["why"]),
-        (&json!("kit"), &json!("urzua is not on PATH")),
+        (&json!("urzua-harness"), &json!("urzua is not on PATH")),
         "{line}"
     );
     let v: Value = serde_json::from_str(&out).unwrap();
@@ -377,7 +377,7 @@ fn an_urzua_that_does_not_answer_before_the_deadline_refuses_the_edit() {
 
 #[test]
 fn only_a_tool_that_is_no_edit_and_no_mcp_tool_is_let_through_without_urzua() {
-    let repo = Repo::plain();
+    let repo = Repo::new(&config("", "  limits: {hook_timeout_seconds: 300}\n"));
     let real = common::pinned_urzua().display().to_string();
     let started = repo.root.join("started");
     repo.script(
@@ -537,7 +537,7 @@ fn a_relative_path_entry_names_one_urzua_for_every_step() {
         payload["cwd"] = json!(sub);
         let (out, line) = repo.hook_as(c, payload.to_string().as_bytes());
         assert_eq!(
-            line["why"], "PATH has an entry that is not absolute",
+            line["why"], "it takes a shell to say which urzua runs",
             "planted: {plant}: {line}"
         );
         assert_eq!(decided(&out), "deny", "planted: {plant}: {out}");
