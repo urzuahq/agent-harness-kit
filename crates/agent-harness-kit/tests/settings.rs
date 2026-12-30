@@ -322,6 +322,31 @@ fn a_kit_that_hangs_is_stopped_and_nothing_is_left_running() {
 }
 
 #[test]
+fn a_function_named_kill_or_sleep_changes_nothing_about_the_watcher() {
+    let command = entry(&printed())["command"].as_str().unwrap().to_string();
+    let short = command.replace("-lt 110 ", "-lt 2 ");
+    let bench = Bench::new();
+    let kit = bench.root.join("kit/agent-harness-kit");
+    let [(_, allowed), _, (_, refused)] = bench.edits();
+    for shell in shells() {
+        let with = |name: &str, command: &str, payload: &Value| {
+            let mut c = Command::new(&shell);
+            c.env(format!("BASH_FUNC_{name}%%"), "() { :; }");
+            bench.run_in(c, command, payload)
+        };
+        common::executable(&kit, "trap '' HUP INT TERM; exec /bin/sleep 20");
+        let started = std::time::Instant::now();
+        let said = with("kill", &short, &refused);
+        assert_eq!(decision(&said), "deny", "{shell:?}");
+        assert!(started.elapsed().as_secs() < 10, "{shell:?}: not stopped");
+        let real = env!("CARGO_BIN_EXE_agent-harness-kit");
+        common::executable(&kit, &format!("/bin/sleep 1; exec '{real}' \"$@\""));
+        // Only the kit says `{}`; urzua's hook says nothing.
+        assert_eq!(with("sleep", &command, &allowed), "{}\n", "{shell:?}");
+    }
+}
+
+#[test]
 fn a_session_starts_with_one_line_only_when_the_kit_does_not_work() {
     let settings: Value = serde_json::from_str(&printed()).unwrap();
     let start = &settings["hooks"]["SessionStart"][0];
@@ -336,11 +361,8 @@ fn a_session_starts_with_one_line_only_when_the_kit_does_not_work() {
         assert_eq!(bench.run(&shell, command, &event), "", "{shell:?}");
         for (name, mode, body) in FAILURES {
             let _ = std::fs::remove_file(&kit);
-            // The two that only fail while they judge or by their exit code.
-            if ["killed", "failed exit", "ulimit"]
-                .iter()
-                .any(|w| name.contains(w) || body.contains(w))
-            {
+            // The two that do not fail on a call that edits nothing, or not on macOS.
+            if name.contains("killed") || body.contains("ulimit") {
                 continue;
             }
             if mode != 0 {
@@ -351,7 +373,7 @@ fn a_session_starts_with_one_line_only_when_the_kit_does_not_work() {
             let said: Value = serde_json::from_str(&said).unwrap();
             let line = said["systemMessage"].as_str().unwrap();
             assert!(
-                line.starts_with("agent-harness-kit does not work here"),
+                line.starts_with("agent-harness-kit does not work here, so urzua's hook, if"),
                 "{name}: {line}"
             );
         }

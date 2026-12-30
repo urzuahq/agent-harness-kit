@@ -620,11 +620,14 @@ def main():
     options.add_argument("--kit", default=shutil.which("agent-harness-kit"))
     options.add_argument("--urzua", default=shutil.which("urzua"))
     options.add_argument("--workers", type=int, default=os.cpu_count() // 2)
-    options.add_argument("--only", help="one repository", choices=HISTORY)
+    options.add_argument("--only", help="one repository (a clone of garita is needed too)", choices=HISTORY)
     options.add_argument("--raw", type=argparse.FileType("w"), help="a file for every result")
     given = options.parse_args()
     clones = os.path.abspath(given.clones)
     tips = {n: t for n, t in HISTORY.items() if given.only in (None, n)}
+    missing = [n for n in HISTORY if n in (*tips, "garita") and not os.path.isdir(f"{clones}/{n}")]
+    if missing:
+        options.error(f"no clone in {clones} of: {', '.join(missing)}")
     jobs = []
     for name, tip in tips.items():
         source = os.path.join(clones, name)
