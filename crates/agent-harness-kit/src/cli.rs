@@ -18,6 +18,7 @@ const HELP: &str = "\
 Usage: agent-harness-kit <command>
 
   hook claude-code edit [--shadow <file>]  Judge the edit in the hook payload on stdin
+  settings claude-code                     Print the hook's entry for the host's settings
   describe                                 Print the commands and their inputs as JSON
   --version                                Print the version
 ";
@@ -29,8 +30,7 @@ pub fn run(args: &[OsString]) -> ExitCode {
         ["--help"] | ["-h"] => print(HELP, 0),
         ["describe"] => print(&format!("{:#}\n", describe()), 0),
         ["hook", adapter, event] if hook::handles(adapter, event) => {
-            hook::run();
-            ExitCode::SUCCESS
+            ExitCode::from(u8::from(!hook::run()))
         }
         ["hook", adapter, event, SHADOW, _] if hook::handles(adapter, event) => {
             hook::shadow(Path::new(&args[4]));
@@ -39,6 +39,10 @@ pub fn run(args: &[OsString]) -> ExitCode {
         ["hook", ..] => usage(&format!(
             "hook takes an adapter and an event, then {SHADOW} <file> if wanted; this version has `hook claude-code edit`"
         )),
+        ["settings", adapter] if hook::handles(adapter, "edit") => {
+            print(&hook::settings::text(), 0)
+        }
+        ["settings", ..] => usage("settings takes an adapter; this version has `settings claude-code`"),
         [] => usage("no command was given; `agent-harness-kit describe` lists them"),
         [other, ..] => usage(&format!(
             "'{other}' is not a command; `agent-harness-kit describe` lists them"
@@ -111,6 +115,14 @@ fn describe() -> Value {
                 },
             ],
             "stdin": {"format": "json", "means": "The hook event the agent host sends, in that host's format."},
+        }, {
+            "name": "settings",
+            "profile": "exempt",
+            "protocol": "host-settings",
+            "safe": true,
+            "scopes": [],
+            "metrics": [],
+            "args": [positional("adapter", "claude-code", "The agent host whose settings the entry is for.")],
         }],
     })
 }

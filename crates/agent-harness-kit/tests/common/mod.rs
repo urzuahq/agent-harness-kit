@@ -79,7 +79,7 @@ pub fn urzua() -> Command {
         executable(
             &file,
             &format!(
-                "case \"$*\" in 'harness hook claude-code edit') exec '{}' hook claude-code edit;; esac\nexec '{}' \"$@\"",
+                "case \"$*\" in 'harness hook claude-code edit') o=$('{}' hook claude-code edit) || exit; [ \"$o\" = '{{}}' ] || printf '%s\\n' \"$o\"; exit;; esac\nexec '{}' \"$@\"",
                 env!("CARGO_BIN_EXE_agent-harness-kit"),
                 pinned_urzua().display()
             ),
@@ -161,7 +161,18 @@ pub fn run_hook(
     for (k, v) in envs {
         c.env(k, v);
     }
-    with_stdin(&mut c, payload.as_bytes())
+    let mut out = with_stdin(&mut c, payload.as_bytes());
+    out.stdout = said(out.stdout);
+    out
+}
+
+/// The kit's stdout as urzua's hook would print it: nothing where the kit says
+/// that it has nothing to say.
+pub fn said(stdout: Vec<u8>) -> Vec<u8> {
+    match &stdout[..] {
+        b"{}\n" => Vec::new(),
+        _ => stdout,
+    }
 }
 
 pub fn with_stdin(c: &mut Command, stdin: &[u8]) -> Output {

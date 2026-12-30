@@ -129,7 +129,7 @@ impl Repo {
 fn answered(out: Output) -> String {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stderr.is_empty(), "{out:?}");
-    String::from_utf8(out.stdout).unwrap()
+    String::from_utf8(common::said(out.stdout)).unwrap()
 }
 
 fn refusal(stdout: &str) -> String {
@@ -180,7 +180,7 @@ fn a_refusal_is_one_sentence_of_reason_and_one_of_what_to_do() {
         ),
         (
             repo.write(ADR, &blank),
-            "urzua refused this edit to docs/adr/ADR-1-a.md: ",
+            "urzua refused this edit: no header-shaped region found -- required fields [\"Status\"] cannot be checked",
         ),
     ] {
         let (out, line) = repo.hook(&payload);

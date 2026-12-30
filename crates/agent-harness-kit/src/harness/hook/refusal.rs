@@ -13,8 +13,9 @@ use super::Whole;
 pub fn text(report: &Value, whole: &Whole<'_>) -> Option<String> {
     let verdict = &report["harness_verdict"];
     let rel = whole.rel.as_str();
-    if let Some(first) = verdict["findings"].get(0) {
-        return finding(rel, first, verdict["findings"].as_array()?.len());
+    let findings = verdict["findings"].as_array()?;
+    if !findings.is_empty() {
+        return finding(rel, findings);
     }
     let message = verdict["message"].as_str()?;
     if message.contains("did NOT judge") || message.contains("The same write also reaches") {
@@ -36,18 +37,74 @@ pub fn text(report: &Value, whole: &Whole<'_>) -> Option<String> {
     }
 }
 
-fn finding(rel: &str, first: &Value, count: usize) -> Option<String> {
-    let reason = first_sentence(first["message"].as_str()?);
-    let next = match count {
-        1 => "Fix that in your edit and try again.".to_string(),
-        n => format!(
-            "Fix that and the {} more that `urzua check --stdin-path {rel}` lists for your text, then try again.",
-            n - 1
-        ),
+/// The first finding that names a command, else the first: a command left out
+/// invites an agent to write by hand what the command writes.
+fn finding(rel: &str, findings: &[Value]) -> Option<String> {
+    let commands = |f: &&Value| {
+        let message = f["message"].as_str().unwrap_or("");
+        clauses(message).into_iter().any(names_a_command)
+    };
+    let shown = findings.iter().find(commands).or(findings.first())?;
+    let clauses: Vec<String> = clauses(shown["message"].as_str()?)
+        .into_iter()
+        .map(squeezed)
+        .collect();
+    let (cause, said) = clauses.split_first()?;
+    let steps: Vec<String> = Some(said.join("; "))
+        .filter(|s| !s.is_empty())
+        .map(|s| sentence(&s))
+        .into_iter()
+        .chain(action(&shown["suggested_action"], rel))
+        .collect();
+    let step = if steps.is_empty() {
+        "Fix that in your edit".to_string()
+    } else {
+        steps.join(". ")
+    };
+    let rest = match findings.len() - 1 {
+        0 => String::new(),
+        more => {
+            format!(
+                " fix the {more} more that `urzua check --stdin-path {rel}` lists for your text,"
+            )
+        }
     };
     Some(format!(
-        "urzua refused this edit to {rel}: {reason}. {next}"
+        "urzua refused this edit: {cause}. {step},{rest} then try again."
     ))
+}
+
+/// `clause` as the start of a sentence, unless it starts with a name.
+fn sentence(clause: &str) -> String {
+    let word = clause.split(' ').next().unwrap_or("");
+    if word.is_empty() || !word.chars().all(|c| c.is_ascii_lowercase()) {
+        return clause.to_string();
+    }
+    let (first, rest) = clause.split_at(1);
+    first.to_uppercase() + rest
+}
+
+/// The edit a finding's `suggested_action` names. A `run-command` is left out: it
+/// repairs the record on disk, which the refused edit never reached.
+fn action(action: &Value, rel: &str) -> Option<String> {
+    let target = &action["target"];
+    let field = target["field"].as_str();
+    let what = match field {
+        Some(field) => format!("'{field}'"),
+        None => format!("the section '{}'", target["section"].as_str()?),
+    };
+    let place = match target["file"].as_str() {
+        Some(file) if file != rel => file,
+        _ => "your edit",
+    };
+    Some(match (action["op"].as_str()?, action["value"].as_str()) {
+        ("set", Some(value)) if field.is_some() => format!("Set {what} to '{value}' in {place}"),
+        ("set", _) if field.is_some() => format!("Give {what} a valid value in {place}"),
+        ("set", _) => format!("Correct {what} in {place}"),
+        ("add", _) => format!("Add {what} in {place}"),
+        ("remove", _) => format!("Remove {what} in {place}"),
+        _ => return None,
+    })
 }
 
 fn acceptance(report: &Value, whole: &Whole<'_>) -> Option<String> {
@@ -93,35 +150,165 @@ fn acceptance(report: &Value, whole: &Whole<'_>) -> Option<String> {
     Some(format!("urzua refused this edit: only a person in the group '{group}' may make this status change in {rel}. {next}"))
 }
 
-const LONGEST: usize = 200;
+/// Whether urzua names a command of its own in `clause`, a record's text apart.
+fn names_a_command(clause: &str) -> bool {
+    let quotes = spans(clause).unwrap_or_default();
+    let mut quotes = quotes.into_iter().map(|q| &clause[q.start - 1..]);
+    quotes.any(|q| q.starts_with("`urzua "))
+}
 
-/// The first sentence or clause of `message`, without its closing mark.
-fn first_sentence(message: &str) -> String {
-    let line = message.lines().next().unwrap_or("");
-    let end = [". ", "; "]
-        .iter()
-        .filter_map(|m| line.find(m))
-        .min()
-        .unwrap_or(line.len());
-    let sentence = line[..end].trim_end_matches('.');
-    if sentence.chars().count() <= LONGEST {
-        return sentence.to_string();
+/// The clauses of a finding's message: the cause, then what to do about it, up to
+/// the first command. One that begins as the cause does is one more cause of the
+/// same kind and is left out.
+fn clauses(message: &str) -> Vec<&str> {
+    let line = message.lines().next().unwrap_or("").trim_end_matches('.');
+    let mut all = Vec::new();
+    let mut from = 0;
+    for (at, _) in line.match_indices([';', '.']) {
+        let Some(rest) = line[at + 1..].strip_prefix(' ') else {
+            continue;
+        };
+        if at > from && (spans(&line[from..at]).is_some() || spans(rest).is_some()) {
+            all.push(&line[from..at]);
+            from = at + 2;
+        }
     }
-    let cut: String = sentence.chars().take(LONGEST).collect();
-    format!("{cut}...")
+    all.push(&line[from..]);
+    let begins = |text: &str| text.split(' ').next().map(str::to_string);
+    let cause = all.remove(0);
+    all.retain(|c| !c.is_empty() && begins(c) != begins(cause));
+    let command = all.iter().position(|c| names_a_command(c));
+    all.truncate(command.map_or(all.len(), |at| at + 1));
+    all.insert(0, cause);
+    all
+}
+
+/// Where the outermost quotes of `text` are, in `"` or backticks, or `None` when a
+/// quote or a bracket is left open. A `"` quote is a record's own text: it may hold
+/// quotes of its own, and nothing else in it is read.
+fn spans(text: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    let mut open: Vec<(char, usize)> = Vec::new();
+    let mut found = Vec::new();
+    let mut before = ' ';
+    for (at, c) in text.char_indices() {
+        let after = text[at + c.len_utf8()..].chars().next().unwrap_or(' ');
+        let within = open.last().map_or(' ', |(mark, _)| *mark);
+        let closes = match (within, c) {
+            ('`', '`') | ('(', ')') => true,
+            ('"', '"') => !after.is_alphanumeric(),
+            _ => false,
+        };
+        if closes {
+            let (_, from) = open.pop()?;
+            if c != ')' && !open.iter().any(|(mark, _)| *mark != '(') {
+                found.push(from + 1..at);
+            }
+        } else if within != '`' && c == '"' && !before.is_alphanumeric()
+            || !matches!(within, '`' | '"') && matches!(c, '`' | '(')
+        {
+            open.push((c, at));
+        } else if within != '`' && c == '"' || !matches!(within, '`' | '"') && c == ')' {
+            return None;
+        }
+        before = c;
+    }
+    open.is_empty().then_some(found)
+}
+
+/// The longest quote shown whole, and how much of a longer one's two ends is.
+const QUOTE: usize = 90;
+const ENDS: (usize, usize) = (55, 25);
+
+/// `text` with the middle of each long quote left out; a command stays whole, and
+/// so does every word of urzua's own.
+fn squeezed(text: &str) -> String {
+    let mut out = text.to_string();
+    for span in spans(text).unwrap_or_default().into_iter().rev() {
+        let quote: Vec<char> = text[span.clone()].chars().collect();
+        let command = ["urzua ", "--"]
+            .iter()
+            .any(|c| text[span.clone()].starts_with(c));
+        if quote.len() > QUOTE && !command {
+            let head: String = quote[..ENDS.0].iter().collect();
+            let tail: String = quote[quote.len() - ENDS.1..].iter().collect();
+            out.replace_range(
+                span,
+                &format!("{}...{}", head.trim_end(), tail.trim_start()),
+            );
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn said(findings: Value) -> String {
+        let text = finding("docs/a.md", findings.as_array().unwrap()).unwrap();
+        text.strip_prefix("urzua refused this edit: ")
+            .unwrap()
+            .to_string()
+    }
 
     #[test]
-    fn a_long_message_is_cut_to_its_first_sentence() {
-        assert_eq!(
-            first_sentence("the field 'Status' is blank; name one. Then stop.\n  more"),
-            "the field 'Status' is blank"
+    fn a_long_quote_is_cut_in_the_middle_and_the_cause_after_it_stays() {
+        let item = format!(
+            "The first; `urzua check` words {}the last words.",
+            "x ".repeat(90)
         );
-        assert_eq!(first_sentence("see docs/a.md."), "see docs/a.md");
-        assert_eq!(first_sentence(&"é".repeat(300)).chars().count(), 203);
+        let message = format!("MILE-1 is Done but item 1 \"{item}\" is unresolved: no evidence clause; MILE-1 is Done but item 2 \"y\" is unresolved: no evidence clause");
+        let action = json!({"kind": "edit-field", "op": "set", "target": {"file": "docs/a.md", "field": "Status"}, "value": "Planned"});
+        assert_eq!(
+            said(json!([{"message": message, "suggested_action": action}])),
+            "MILE-1 is Done but item 1 \"The first; `urzua check` words x x x x x x x x x x x x...x x x x x the last words.\" is unresolved: no evidence clause. Set 'Status' to 'Planned' in your edit, then try again."
+        );
+    }
+
+    #[test]
+    fn the_clause_that_says_what_to_do_is_the_next_step_even_after_a_quote_cut_open() {
+        let message = "the section `## A` changed: \"He said \"Keep; the\" became \"It\"; add an amendment section instead of editing what was decided";
+        assert_eq!(
+            said(json!([{"message": message}])),
+            "the section `## A` changed: \"He said \"Keep; the\" became \"It\". Add an amendment section instead of editing what was decided, then try again."
+        );
+    }
+
+    #[test]
+    fn a_finding_with_a_command_comes_first_and_its_command_is_whole() {
+        let long = "docs/".to_string() + &"long-".repeat(30) + "name.md";
+        let message = format!("the pin on 'x' was removed; restore the pin; else run `urzua fix --pin --ids {long} --reason \"<why; how>\"`; to move it, do another thing");
+        assert_eq!(
+            said(json!([{"message": "field 'A' is empty"}, {"message": message}])),
+            format!("the pin on 'x' was removed. Restore the pin; else run `urzua fix --pin --ids {long} --reason \"<why; how>\"`, fix the 1 more that `urzua check --stdin-path docs/a.md` lists for your text, then try again.")
+        );
+    }
+
+    #[test]
+    fn a_message_of_one_clause_gets_the_step_of_its_action_or_a_plain_one() {
+        assert_eq!(
+            said(json!([{"message": "see docs/a.md (e.g. \"A-1\"; not B)."}])),
+            "see docs/a.md (e.g. \"A-1\"; not B). Fix that in your edit, then try again."
+        );
+        for (op, target, step) in [
+            ("remove", json!({"field": "F"}), "Remove 'F' in your edit"),
+            (
+                "set",
+                json!({"field": "F", "file": "docs/b.md"}),
+                "Give 'F' a valid value in docs/b.md",
+            ),
+            (
+                "add",
+                json!({"section": "What"}),
+                "Add the section 'What' in your edit",
+            ),
+        ] {
+            let action = json!({"op": op, "target": target});
+            assert_eq!(
+                said(json!([{"message": "it is wrong; ", "suggested_action": action}])),
+                format!("it is wrong. {step}, then try again.")
+            );
+        }
     }
 }

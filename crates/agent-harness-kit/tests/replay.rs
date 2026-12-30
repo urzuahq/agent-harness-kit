@@ -5,7 +5,8 @@
 //! record, one edited record of each, at the commit before.
 //!
 //! Outputs must be equal byte for byte, but for a refusal the kit words itself:
-//! it is shorter on purpose, so it is counted apart, and the decision must agree.
+//! it is shorter on purpose, so it is counted apart, the decision must agree, and
+//! the short text must hold the cause and what urzua says to do ([`left_out`]).
 
 mod common;
 
@@ -100,7 +101,7 @@ impl Session {
     fn run(&self, c: Command, stdin: &str) -> String {
         let out = common::with_stdin(&mut self.command(c), stdin.as_bytes());
         assert_eq!(out.status.code(), Some(0), "{out:?}");
-        String::from_utf8(out.stdout).unwrap()
+        String::from_utf8(common::said(out.stdout)).unwrap()
     }
 
     /// The kit's log line for `payload`, and how its answer compares.
@@ -133,7 +134,12 @@ impl Session {
         if ours == theirs || (!judged && without_nonces(ours) == without_nonces(theirs)) {
             Outcome::Same
         } else if judged && [ours, theirs].iter().all(|o| decision(o) == "deny") {
-            Outcome::WordingOnly
+            match left_out(&reason(theirs), &reason(ours)) {
+                None => Outcome::WordingOnly,
+                Some(lost) => {
+                    Outcome::Different(format!("the refusal leaves out {lost:?}: {}", reason(ours)))
+                }
+            }
         } else {
             Outcome::Different(format!("the kit ({line}) says {ours} and urzua {theirs}"))
         }
@@ -171,6 +177,98 @@ fn decision(stdout: &str) -> String {
     let v: Value = serde_json::from_str(stdout).unwrap_or_default();
     let d = &v["hookSpecificOutput"]["permissionDecision"];
     d.as_str().unwrap_or("none").to_string()
+}
+
+fn reason(stdout: &str) -> String {
+    let v: Value = serde_json::from_str(stdout).unwrap_or_default();
+    let d = &v["hookSpecificOutput"]["permissionDecisionReason"];
+    d.as_str().unwrap_or("").to_string()
+}
+
+/// What the kit's `short` refusal lost of urzua's `full` one, or `None`. It must
+/// hold the cause and the next step of one finding, and one with a command where
+/// urzua names any; a refusal by a gate or a protected path, which lists no
+/// finding, must name the file and the group, and say who can make the change.
+fn left_out(full: &str, short: &str) -> Option<String> {
+    let listed = full.split("\nFix the record").next().unwrap_or("");
+    let findings: Vec<&str> = listed
+        .lines()
+        .filter(|l| l.starts_with("  "))
+        .filter_map(|l| l.split_once(": [")?.1.split_once("] "))
+        .map(|(_, message)| message)
+        .collect();
+    let lost = |parts: Vec<String>| {
+        let short = short.to_lowercase();
+        parts
+            .into_iter()
+            .find(|p| !short.contains(&p.trim().to_lowercase()))
+    };
+    if findings.is_empty() {
+        if !["a person", "both groups approve"]
+            .iter()
+            .any(|w| short.contains(w))
+        {
+            return Some("who can make the change".to_string());
+        }
+        let mut parts = Vec::new();
+        let words = || full.split_whitespace();
+        let after = |mark: &str| words().skip_while(|w| *w != mark).nth(1);
+        parts.extend(
+            after("refused.")
+                .filter(|w| w.contains('/'))
+                .map(str::to_string),
+        );
+        if full.starts_with("urzua harness (acceptance)") {
+            let group = full.split("by '").nth(1).and_then(|g| g.split('\'').next());
+            parts.extend(group.map(|g| format!("'{g}'")));
+        }
+        return lost(parts);
+    }
+    let named: Vec<&&str> = findings.iter().filter(|m| command(m).is_some()).collect();
+    let must = if named.is_empty() {
+        findings.iter().collect()
+    } else {
+        named
+    };
+    let mut losses = must.into_iter().map(|m| lost(cause_and_step(m)));
+    let first = losses.next()?;
+    if first.is_none() || losses.any(|l| l.is_none()) {
+        None
+    } else {
+        first
+    }
+}
+
+/// The first command urzua names in a finding's message, outside a record's text.
+fn command(message: &str) -> Option<&str> {
+    let (from, _) = message
+        .match_indices("`urzua ")
+        .find(|(at, _)| message[..*at].matches('"').count() % 2 == 0)?;
+    let len = message[from + 1..].find('`')?;
+    Some(&message[from..from + len + 2])
+}
+
+/// The words of a finding that its short text must hold: what the message says
+/// around each quoted text up to its first clause's end, and then its command or,
+/// where it names none, its last clause. A clause that begins as the message does
+/// is another cause, not a step.
+fn cause_and_step(message: &str) -> Vec<String> {
+    let message = message.trim_end_matches('.');
+    let mut around = Vec::new();
+    for piece in message.split('"').step_by(2) {
+        let ends = [piece.find("; "), piece.find(". ")];
+        let end = ends.into_iter().flatten().min();
+        // A long name in backticks is shortened too.
+        around.extend(piece[..end.unwrap_or(piece.len())].split('`').step_by(2));
+        if end.is_some() {
+            break;
+        }
+    }
+    let first_word = |t: &str| t.split(' ').next().map(str::to_string);
+    let last = message.rsplit_once("; ").map(|(_, last)| last);
+    let last = last.filter(|l| !l.contains('"') && first_word(l) != first_word(message));
+    around.extend(command(message).or(last));
+    around.into_iter().map(str::to_string).collect()
 }
 
 /// `text` without the random ids of urzua's in-session question.
@@ -435,12 +533,45 @@ fn a_planted_difference_is_told_from_a_difference_in_wording() {
     let judged = json!({"route": "judge"});
     let of = |line: &Value, ours: &str, theirs: &str| session.outcome(&mcp, line, ours, theirs);
     assert_eq!(of(&judged, "", ""), Outcome::Same);
-    assert_eq!(of(&judged, &deny("a"), &deny("b")), Outcome::WordingOnly);
+    assert_eq!(
+        of(&judged, &deny("a person"), &deny("b")),
+        Outcome::WordingOnly
+    );
     for (line, ours, theirs) in [
         (&judged, String::new(), deny("b")),
         (&judged, deny("a"), String::new()),
         (&json!({"route": "urzua-harness"}), deny("a"), deny("b")),
     ] {
         assert!(matches!(of(line, &ours, &theirs), Outcome::Different(_)));
+    }
+}
+
+#[test]
+fn a_short_refusal_that_loses_the_cause_or_the_step_is_a_difference() {
+    let finding = |message: &str| {
+        format!("urzua harness (editor-hook): blocked. urzua reports errors this edit introduced:\n  docs/a.md:3: [a.rule] {message}\nFix the record as the findings say.")
+    };
+    let item = "a text ".repeat(40);
+    let cases = [
+        // What version 0.1 said, and what this one does, of the same finding.
+        (
+            finding(&format!("MILE-1 is Done but Done means item 1 \"{item}\" is unresolved: no evidence clause; MILE-1 is Done but Done means item 2 \"x\" is unresolved: no evidence clause")),
+            format!("urzua refused this edit to docs/a.md: MILE-1 is Done but Done means item 1 \"{}.... Fix that in your edit and try again.", &item[..150]),
+            "urzua refused this edit: MILE-1 is Done but Done means item 1 \"a text...a text\" is unresolved: no evidence clause. Set 'Status' to 'Planned' in your edit, then try again.",
+        ),
+        (
+            finding("the body differs at line 3: the section `## A` changed: \"asked \"Keep the\" became \"It\"; add an amendment section or a revision-log row instead of editing what was decided"),
+            "urzua refused this edit to docs/a.md: the body differs at line 3: the section `## A` changed: \"asked \"Keep the\" became \"It\". Fix that in your edit and try again.".to_string(),
+            "urzua refused this edit: the body differs at line 3: the section `## A` changed: \"asked \"Keep the\" became \"It\". Add an amendment section or a revision-log row instead of editing what was decided, then try again.",
+        ),
+        (
+            finding("the pin on 'a' changed from 1 to 2 with no row the pinning tools write for that change; put the merge base's pin back, then re-pin with `urzua fix --rebaseline --apply`"),
+            "urzua refused this edit to docs/a.md: the pin on 'a' changed from 1 to 2 with no row the pinning tools write for that change. Fix that in your edit and try again.".to_string(),
+            "urzua refused this edit: the pin on 'a' changed from 1 to 2 with no row the pinning tools write for that change. Put the merge base's pin back, then re-pin with `urzua fix --rebaseline --apply`, then try again.",
+        ),
+    ];
+    for (full, before, after) in cases {
+        assert!(left_out(&full, &before).is_some(), "{before}");
+        assert_eq!(left_out(&full, after), None, "{full}");
     }
 }
