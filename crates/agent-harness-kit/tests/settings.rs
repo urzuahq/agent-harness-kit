@@ -72,6 +72,17 @@ fn the_timeout_is_twice_the_time_the_configuration_gives_the_hook() {
         .unwrap();
     let out = String::from_utf8(out.stdout).unwrap();
     assert_eq!(entry(&out)["timeout"], 600);
+    let out = common::kit()
+        .args(["settings", "claude-code"])
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(bench.repo())
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{report}");
+    assert_eq!(report["status"], "not-run", "{report}");
+    let error = report["error"].as_str().unwrap();
+    assert!(error.contains("hook_timeout_seconds"), "{report}");
 }
 
 /// The shells a host may run the entry in, as far as this machine has them.
@@ -126,7 +137,10 @@ impl Bench {
 
     /// What `command` prints for `payload` in `shell`, as the host would see it.
     fn run(&self, shell: &std::path::Path, command: &str, payload: &Value) -> String {
-        let mut c = Command::new(shell);
+        self.run_in(Command::new(shell), command, payload)
+    }
+
+    fn run_in(&self, mut c: Command, command: &str, payload: &Value) -> String {
         let path = [self.root.join("kit"), self.root.join("urzua")];
         let path = path
             .into_iter()
@@ -172,7 +186,18 @@ fn decision(stdout: &str) -> String {
 }
 
 /// The ways the kit can fail, each a file named as the kit. `$REAL` is the kit.
-const FAILURES: [(&str, u32, &str); 9] = [
+const FAILURES: [(&str, u32, &str); 12] = [
+    (
+        "an answer and a failed exit",
+        0o755,
+        "cat >/dev/null; echo '{\"systemMessage\": \"x\"}'; exit 3",
+    ),
+    ("nothing to say and a failed exit", 0o755, "cat >/dev/null; echo '{}'; exit 1"),
+    (
+        "an object that is no answer",
+        0o755,
+        "cat >/dev/null; echo '{\"hookSpecificOutput\":{}}'",
+    ),
     ("missing", 0, ""),
     ("not allowed to run", 0o644, "exit 0"),
     ("a crash", 0o755, "kill -ABRT $$"),
@@ -230,7 +255,7 @@ fn a_kit_that_answers_decides_as_urzuas_hook_does() {
         ),
     );
     // With no urzua hook to fall back on, an answer can only be the kit's.
-    let command = command.split("; fi; printf").next().unwrap().to_string() + "; fi";
+    let command = command.split("; fi; \\printf").next().unwrap().to_string() + "; fi";
     for shell in shells() {
         for (wanted, payload) in bench.edits() {
             let _ = std::fs::remove_file(&ran);
@@ -254,6 +279,94 @@ fn with_neither_the_kit_nor_urzua_the_entry_says_what_urzuas_does() {
             let alone = bench.run(&shell, installed, &payload);
             assert!(alone.contains("not-run"), "{alone}");
             assert_eq!(bench.run(&shell, &command, &payload), alone, "{shell:?}");
+        }
+    }
+}
+
+/// A name, the shell's flags and the variables.
+type Environment = (&'static str, Vec<&'static str>, Vec<(&'static str, String)>);
+
+/// What a user's environment can hold that changes what a shell does.
+fn environments(bench: &Bench) -> Vec<Environment> {
+    let rc = "alias cat='echo alias'\ncat() { echo function; }\nprintf() { echo function; }\nexport p=1 o=1\nset -aeu\n";
+    std::fs::write(
+        bench.root.join("bash_env"),
+        format!("shopt -s expand_aliases\n{rc}"),
+    )
+    .unwrap();
+    std::fs::write(bench.root.join(".zshenv"), rc).unwrap();
+    let at = |file: &str| bench.root.join(file).to_string_lossy().to_string();
+    let var = |k, v: &str| (k, v.to_string());
+    vec![
+        (
+            "p and o are exported",
+            vec![],
+            vec![var("p", "1"), var("o", "1")],
+        ),
+        ("set -a", vec!["-a"], vec![]),
+        ("set -aefu", vec!["-aefu"], vec![var("p", "1")]),
+        (
+            "SHELLOPTS",
+            vec![],
+            vec![var(
+                "SHELLOPTS",
+                "allexport:errexit:nounset:noglob:noclobber:pipefail",
+            )],
+        ),
+        (
+            "IFS and CDPATH",
+            vec![],
+            vec![var("IFS", "{\":p"), var("CDPATH", "/usr")],
+        ),
+        (
+            "exported functions",
+            vec![],
+            vec![
+                var("BASH_FUNC_cat%%", "() { echo function; }"),
+                var("BASH_FUNC_printf%%", "() { echo function; }"),
+            ],
+        ),
+        (
+            "a startup file",
+            vec![],
+            vec![("BASH_ENV", at("bash_env")), ("ZDOTDIR", at(""))],
+        ),
+    ]
+}
+
+#[test]
+fn a_large_edit_is_judged_whatever_the_environment_holds() {
+    let command = entry(&printed())["command"].as_str().unwrap().to_string();
+    let bench = Bench::new();
+    let kit = bench.root.join("kit/agent-harness-kit");
+    let real = env!("CARGO_BIN_EXE_agent-harness-kit");
+    let large = "x".repeat(200_000);
+    let edits = [
+        ("deny", bench.write(".claude/settings.json", &large)),
+        ("allow", bench.write("notes.txt", &large)),
+    ];
+    for shell in shells() {
+        for (name, flags, vars) in environments(&bench) {
+            for (wanted, payload) in &edits {
+                for there in [true, false] {
+                    let _ = std::fs::remove_file(&kit);
+                    if there {
+                        std::os::unix::fs::symlink(real, &kit).unwrap();
+                    }
+                    let mut c = Command::new(&shell);
+                    c.args(&flags).envs(vars.iter().map(|(k, v)| (k, v)));
+                    let said = bench.run_in(c, &command, payload);
+                    let case = format!("{name}, {wanted}, kit {there}, {shell:?}: {said:.300}");
+                    assert!(!said.contains("not-run"), "{case}");
+                    assert_eq!(decision(&said), *wanted, "{case}");
+                    // The kit's `{}` and its refusal are not what urzua's hook prints,
+                    // but where the environment defines functions the kit relays that
+                    // hook's answer.
+                    let judges = !["a startup file", "exported functions"].contains(&name);
+                    let kits = said == "{}\n" || said.contains("urzua refused this edit");
+                    assert!(kits == there || !judges && there, "{case}");
+                }
+            }
         }
     }
 }

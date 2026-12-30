@@ -1,7 +1,7 @@
 ---
 Status: Draft
 Date: 2026-12-30
-Version: '0.6'
+Version: '0.7'
 ---
 # 1. The edit hook and its routes
 
@@ -89,11 +89,24 @@ hook past the host's own timeout, where the edit would go through.
 **The settings entry.** The host lets an edit through when a hook fails, so the kit is run by the shell
 command that `agent-harness-kit settings claude-code` prints and the README shows (a test holds the two
 equal). It reads the payload into a variable and gives it to the kit. An answer stands when the kit
-exits 0 and prints `{}` or an object that begins with `hookSpecificOutput` or `systemMessage`. In every
-other case the same payload goes to the command of urzua's installed hook, unchanged: urzua's hook
-decides, and a missing urzua is reported as that command reports it. The command is POSIX sh, writes no
-file and needs no `timeout`. The entry's timeout is twice `hook_timeout_seconds`, so that urzua's hook
-has its whole time after a kit that failed at the end of its own.
+exits 0 and prints `{}`, or a text that begins as the kit's answers do (`{"hookSpecificOutput":
+{"hookEventName": "` or `{"systemMessage": "`) and ends with the closing brackets. That is a look at the
+two ends, not a parse: other text between them would pass. In every other case the same payload goes to
+the command of urzua's installed hook: urzua's hook decides, and a missing urzua is reported as that
+command reports it. The command is POSIX sh, writes no file and needs no `timeout`.
+
+It first undoes what a user's environment can change: `allexport`, `errexit` and `nounset`, exported
+variables with the names it uses (either would put the payload into the environment of the kit and of
+urzua, and Linux starts no program with a variable of 128 KB or more), and functions named `cat` or
+`printf`. An alias of those two is not used for the payload. Not undone, and as bad for urzua's own
+entry: functions or aliases of other commands, an alias of `printf` in a startup file, and a startup
+file that prints something.
+
+The entry's timeout is twice `hook_timeout_seconds`, so that urzua's hook has its whole time after a kit
+that failed at the end of its own. It is fixed when it is printed, so the command must run in the
+repository, and again when the setting is raised. Where a configuration at or above the directory names
+the setting, or cannot be read, and `urzua harness limits` does not answer, `settings` prints a `not-run`
+report and exits 2.
 
 ## 4. The query and the answer
 
@@ -119,23 +132,26 @@ the agent's question tool, which stores a challenge, and `judge` stores nothing.
 
 ## 5. The refusal text
 
-One sentence with the cause and one with what to do next, from the report's structured fields and the
-first finding. No list and no rule names. urzua's full text is in the log line's `detail`.
+From the report's own fields. A finding's message can quote a record, and urzua marks no part of it as
+quoted, so the kit reads nothing out of a message. urzua's full text is in the log line's `detail`.
 
-- **The cause** is the first clause of the finding's message. It is never cut: only a text quoted in it
-  that is longer than 90 characters loses its middle.
-- **The next step** is what the message says after the cause, up to and with the first command urzua
-  names, and then the edit the finding's `suggested_action` names. A clause that begins with a word of
-  the cause is one more cause of the same kind and is left out. A `run-command` action is not shown: it
-  repairs the record on disk, which the refused edit never reached. With neither, the text says to fix
-  the cause.
-- **With more than one finding**, the text says how many more there are and which command lists them.
-  Where only a later one names a command of urzua's, that one's step is shown too.
+- **The cause** is the first finding's `message`, whole. What urzua says to do in it, a command included,
+  is therefore there too.
+- **The other findings** are named by their `rule`. The report does not say which finding no small edit
+  cures, so none is put first for that. When the first message holds no "`urzua " and another does, that
+  one is shown whole as well: if the words are a record's, one message too many is all it costs.
+- **The next step** is the edit the first finding's `suggested_action` names. A field, a section or a
+  value is named only when the configuration holds that very text, since it may otherwise be a
+  record's; the text then says to change the edit accordingly. A `run-command` action is not shown: it
+  repairs the record on disk, which the refused edit never reached.
+- The kit's own words hold no command.
 - A status move that two decider groups must approve names both and asks for a pull request.
 - A write through a link names the protected file it reaches.
 - Where the kit is not sure of a true short sentence, the edit takes the `urzua-harness` route and
-  urzua's text stands: an edit urzua could not judge, a refusal by another group than the findings name, a write that two gates cover under two names,
-  and a person who could have been asked and was not.
+  urzua's text stands: an edit urzua could not judge, a refusal by another group than the findings name,
+  a write that two gates cover under two names, a person who could have been asked and was not, a message
+  of more than one line, and a path, a group or a rule with any character but ASCII letters, digits and
+  `-_./@+#`.
 
 ## 6. The log
 
@@ -185,6 +201,8 @@ to read.
 | `guardrails.{acceptance, protected-paths, editor-hook}.enabled` | an edit nothing judged | off when missing, `null` or `false`; any other value is on | refused |
 | the same guardrails' `on_unjudged` | an edit nothing judged | only the string `allow` allows; missing or `null` is urzua's default (`deny` for `acceptance`, `allow` for the others) | refused |
 
+The words of the whole file are also searched for the names a refusal may show (section 5).
+
 A tag or a merge key (`<<`) anywhere counts as a file that cannot be read. The tests compare the kit
 with urzua over a table of these (`tests/never_looser.rs`).
 
@@ -231,9 +249,10 @@ check catches such an edit. The timeout in the settings must be no shorter than 
 - `tests/replay.rs`: the payloads of urzua's tests and one record edit from each of the last 500
   urzua commits that touch a record, through the kit and through urzua's hook. It prints its counts,
   and fails under a floor, on any difference but the wording of a refusal, and on a refusal whose short
-  text lost the cause, the command or the last clause of urzua's.
+  text, held against the fields of urzua's verdict, lost a message or a rule or says a command itself.
 - `tests/settings.rs`: the settings entry in every shell the machine has, with a kit that is missing,
-  may not run, crashes, is killed or prints no answer, beside urzua's hook alone.
+  may not run, crashes, is killed, exits with an error or prints no answer, beside urzua's hook alone;
+  and with a payload of 200,000 characters in environments that would change the shell.
 - `docs/evidence/replay-2026-12-30.md`: the replay of the history of urzuahq's repositories.
 
 > **Revision log**
@@ -246,3 +265,4 @@ check catches such an edit. The timeout in the settings must be no shorter than 
 > | 2026-12-25 | 0.4 | After the third review: the relay is the very command urzua's installed hook runs, in a shell, and decides what a missing urzua means; the kit's own search of `PATH` is only a fast way for a plain one; `judge` is asked only when the session's directories and the file share one repository with one configuration, and the kit no longer runs git; the tool is decided before any process starts. |
 > | 2026-12-25 | 0.5 | After the fourth review, wording only: two shells asked about one call do not answer independently (section 3, step 4), and an unset `CLAUDE_PROJECT_DIR` is not read as urzua reads it (section 9). |
 > | 2026-12-30 | 0.6 | After the replay of 2026-12-30: a settings entry in which urzua's hook decides when the kit gives no answer, the `settings` command that prints it, and `{}` for an answer with nothing to say; a refusal keeps the whole cause and urzua's next step, with its command; what the host's own timeout does is stated. |
+> | 2026-12-30 | 0.7 | After the review of 0.6: the entry undoes what the environment can change, and looks closer at the answer; `settings` refuses where the timeout is not known; a refusal shows urzua's message whole and splits no text, names the other rules, and leaves a path that could read as more than a name to urzua's hook. |

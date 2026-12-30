@@ -40,7 +40,10 @@ pub fn run(args: &[OsString]) -> ExitCode {
             "hook takes an adapter and an event, then {SHADOW} <file> if wanted; this version has `hook claude-code edit`"
         )),
         ["settings", adapter] if hook::handles(adapter, "edit") => {
-            print(&hook::settings::text(), 0)
+            match hook::settings::text() {
+                Ok(settings) => print(&settings, 0),
+                Err(why) => print(&format!("{}\n", not_run("environment", why)), 2),
+            }
         }
         ["settings", ..] => usage("settings takes an adapter; this version has `settings claude-code`"),
         [] => usage("no command was given; `agent-harness-kit describe` lists them"),
