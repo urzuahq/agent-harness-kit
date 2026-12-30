@@ -186,8 +186,8 @@ fn reason(stdout: &str) -> String {
 }
 
 /// What the kit's `short` refusal lost of urzua's `full` one, or `None`. It must
-/// hold the cause and the next step of one finding, and one with a command where
-/// urzua names any; a refusal by a gate or a protected path, which lists no
+/// hold the cause and the next step of the first finding, and a command where urzua
+/// names any in one of them; a refusal by a gate or a protected path, which lists no
 /// finding, must name the file and the group, and say who can make the change.
 fn left_out(full: &str, short: &str) -> Option<String> {
     let listed = full.split("\nFix the record").next().unwrap_or("");
@@ -224,19 +224,12 @@ fn left_out(full: &str, short: &str) -> Option<String> {
         }
         return lost(parts);
     }
-    let named: Vec<&&str> = findings.iter().filter(|m| command(m).is_some()).collect();
-    let must = if named.is_empty() {
-        findings.iter().collect()
-    } else {
-        named
-    };
-    let mut losses = must.into_iter().map(|m| lost(cause_and_step(m)));
-    let first = losses.next()?;
-    if first.is_none() || losses.any(|l| l.is_none()) {
-        None
-    } else {
-        first
+    if let Some(cause) = lost(cause_and_step(findings[0])) {
+        return Some(cause);
     }
+    let commands: Vec<&str> = findings.iter().filter_map(|m| command(m)).collect();
+    let shown = commands.is_empty() || commands.iter().any(|c| short.contains(c));
+    (!shown).then(|| commands[0].to_string())
 }
 
 /// The first command urzua names in a finding's message, outside a record's text.

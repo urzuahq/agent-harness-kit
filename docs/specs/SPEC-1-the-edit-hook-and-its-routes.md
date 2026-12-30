@@ -119,18 +119,18 @@ the agent's question tool, which stores a challenge, and `judge` stores nothing.
 
 ## 5. The refusal text
 
-One sentence with the cause and one with what to do next, from the report's structured fields and one
-finding. No list and no rule names. urzua's full text is in the log line's `detail`.
+One sentence with the cause and one with what to do next, from the report's structured fields and the
+first finding. No list and no rule names. urzua's full text is in the log line's `detail`.
 
-- **The finding** is the first in which urzua names a command, else the first. With more than one, the
-  text says how many more there are and which command lists them.
-- **The cause** is the message's first clause. It is never cut: only a text quoted in it that is longer
-  than 90 characters loses its middle.
+- **The cause** is the first clause of the finding's message. It is never cut: only a text quoted in it
+  that is longer than 90 characters loses its middle.
 - **The next step** is what the message says after the cause, up to and with the first command urzua
-  names, and then the edit the finding's `suggested_action` names. A clause that begins as the cause
-  does is one more cause of the same kind and is left out. A `run-command` action is not shown: it
+  names, and then the edit the finding's `suggested_action` names. A clause that begins with a word of
+  the cause is one more cause of the same kind and is left out. A `run-command` action is not shown: it
   repairs the record on disk, which the refused edit never reached. With neither, the text says to fix
   the cause.
+- **With more than one finding**, the text says how many more there are and which command lists them.
+  Where only a later one names a command of urzua's, that one's step is shown too.
 - A status move that two decider groups must approve names both and asks for a pull request.
 - A write through a link names the protected file it reaches.
 - Where the kit is not sure of a true short sentence, the edit takes the `urzua-harness` route and
