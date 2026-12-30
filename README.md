@@ -65,6 +65,10 @@ command prints a `not-run` report and exits 2.
 **Claude Code lets the edit through when it stops the hook at the entry's timeout**, as it does with
 urzua's hook today. Your pull request check catches such an edit.
 
+**A file can change between the check and the write.** Claude Code then puts the checked edit on top of
+the change that nobody checked. No hook before the write can prevent that; your pull request check judges
+the result.
+
 **urzua does not know this entry.** Once it is in place of urzua's own, `urzua harness status` reports
 `drift` for it, and `urzua harness install` ends `not-run`, because the entry was changed.
 

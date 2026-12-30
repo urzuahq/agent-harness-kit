@@ -1,7 +1,7 @@
 ---
 Status: Draft
 Date: 2026-12-30
-Version: '0.8'
+Version: '0.9'
 ---
 # 1. The edit hook and its routes
 
@@ -244,7 +244,16 @@ through.
 
 Outside the kit's reach, and the same for urzua's hook today: the host lets an edit through when it
 stops the hook at its own timeout, or when the shell of the entry itself is killed. The pull request
-check catches such an edit. The timeout in the settings must be no shorter than the entry says.
+check catches such an edit. The timeout in the settings must be no shorter than the entry says. A kit that
+hangs past its own deadline ends the same way, since the entry waits for it; that takes a stuck process,
+not a slow urzua.
+
+The entry says nothing when it had to go past the kit, so a missing kit can stay unnoticed: urzua's hook
+decides, and nobody is told.
+
+Also the same for both: a file that changes between the check and the write. Claude Code 2.1.341 applies
+the checked edit to the file as it is by then, so what it leaves holds a change that no hook judged. No
+hook that runs before the write can prevent it. The pull request check judges the result.
 
 ## 10. What shows it
 
@@ -274,3 +283,4 @@ check catches such an edit. The timeout in the settings must be no shorter than 
 > | 2026-12-30 | 0.6 | After the replay of 2026-12-30: a settings entry in which urzua's hook decides when the kit gives no answer, the `settings` command that prints it, and `{}` for an answer with nothing to say; a refusal keeps the whole cause and urzua's next step, with its command; what the host's own timeout does is stated. |
 > | 2026-12-30 | 0.7 | After the review of 0.6: the entry undoes what the environment can change, and looks closer at the answer; `settings` refuses where the timeout is not known; a refusal shows urzua's message whole and splits no text, names the other rules, and leaves a path that could read as more than a name to urzua's hook. |
 > | 2026-12-30 | 0.8 | After the second review: urzua's finding stands on its own line and the kit's step below it; more than one message that may hold a command goes to urzua's hook; with several findings no single edit is named; names in a step are short and plain; the entry's variables have names of their own. |
+> | 2026-12-30 | 0.9 | Names three limits: a file that changes between the check and the write, a kit that hangs, and a missing kit that nobody is told of. |
