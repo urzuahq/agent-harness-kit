@@ -66,8 +66,14 @@ settings of a repository that uses urzua, in place of the entry of urzua's own e
 **Use the whole entry, not the bare command.** Claude Code lets an edit through when its hook fails.
 The entry therefore runs the kit in a shell. When the kit is missing, crashes, is killed, exits with
 an error or prints something that does not begin and end like its answers, `urzua harness hook
-claude-code edit` decides on the same edit. When urzua is missing too, the entry says so as urzua's own
-does. The entry looks at the two ends of the answer and does not parse it as JSON.
+claude-code edit` decides on the same edit. A kit that hangs is stopped after 110 seconds, shortly after
+it should have given up by itself, and then urzua's hook decides too. When urzua is missing as well, the
+entry says so as urzua's own does. The entry looks at the two ends of the answer and does not parse it
+as JSON.
+
+**The second entry tells you when the kit does not work.** At the start of a session it gives the kit a
+call that edits nothing, and shows you one line when the kit does not answer. The edits themselves stay
+quiet, also when a kit that passed this call fails or hangs on them.
 
 The timeout is twice your `harness.limits.hook_timeout_seconds` (120 unless set), so that urzua's hook
 still has its whole time after a kit that failed late. **Run the command in your repository, and again
@@ -81,7 +87,7 @@ urzua's hook today. Your pull request check catches such an edit.
 the change that nobody checked. No hook before the write can prevent that; your pull request check judges
 the result.
 
-**urzua does not know this entry.** Once it is in place of urzua's own, `urzua harness status` reports
+**urzua does not know the edit's entry.** Once it is in place of urzua's own, `urzua harness status` reports
 `drift` for it, and `urzua harness install` ends `not-run`, because the entry was changed.
 
 ## See it in a real session
@@ -172,6 +178,9 @@ can name the file and quote values from the edit, such as a status or a title. T
 neither.
 
 ## Work on it
+
+`scripts/replay/replay.py <folder with clones>` replays the history of urzuahq's repositories through the
+kit and urzua's hook. [The evidence of 2026-12-30](docs/evidence/replay-2026-12-30.md) says what it gave.
 
 `cargo test` needs a released urzua on `PATH`, or named in `KIT_TEST_URZUA`. CI uses the one in
 `ci/urzua.pin`. The behaviour is specified in
