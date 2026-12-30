@@ -5,7 +5,8 @@
 //! record, one edited record of each, at the commit before.
 //!
 //! Outputs must be equal byte for byte, but for a refusal the kit words itself:
-//! it is shorter on purpose, so it is counted apart, and the decision must agree.
+//! it is shorter on purpose, so it is counted apart, the decision must agree, and
+//! the short text must hold the cause and what urzua says to do ([`left_out`]).
 
 mod common;
 
@@ -100,7 +101,7 @@ impl Session {
     fn run(&self, c: Command, stdin: &str) -> String {
         let out = common::with_stdin(&mut self.command(c), stdin.as_bytes());
         assert_eq!(out.status.code(), Some(0), "{out:?}");
-        String::from_utf8(out.stdout).unwrap()
+        String::from_utf8(common::said(out.stdout)).unwrap()
     }
 
     /// The kit's log line for `payload`, and how its answer compares.
@@ -121,49 +122,73 @@ impl Session {
 
     fn outcome(&self, payload: &str, line: &Value, ours: &str, theirs: &str) -> Outcome {
         let judged = line["route"] == "judge";
-        if judged {
-            let neutral = self.neutral_verdict(payload);
-            if neutral.as_ref().is_some_and(|n| *n != line["verdict"]) {
-                return Outcome::Different(format!(
-                    "the kit's verdict is {}, urzua's is {neutral:?}",
-                    line["verdict"]
-                ));
-            }
+        let neutral = match judged {
+            true => self.neutral_verdict(payload),
+            false => None,
+        };
+        if let Some(n) = neutral.as_ref().filter(|n| n["verdict"] != line["verdict"]) {
+            return Outcome::Different(format!(
+                "the kit's verdict is {}, urzua's is {n}",
+                line["verdict"]
+            ));
         }
         if ours == theirs || (!judged && without_nonces(ours) == without_nonces(theirs)) {
             Outcome::Same
         } else if judged && [ours, theirs].iter().all(|o| decision(o) == "deny") {
-            Outcome::WordingOnly
+            let lost = neutral.and_then(|n| left_out(&n, &self.project, &reason(ours)));
+            match lost {
+                None => Outcome::WordingOnly,
+                Some(lost) => {
+                    Outcome::Different(format!("the refusal leaves out {lost:?}: {}", reason(ours)))
+                }
+            }
         } else {
             Outcome::Different(format!("the kit ({line}) says {ours} and urzua {theirs}"))
         }
     }
 
-    /// The verdict of `urzua harness run edit` for a Write or an Edit, built as
-    /// urzua's own adapter builds it; `None` for the other tools.
+    /// The verdict of `urzua harness run edit` for one whole-file edit, built as
+    /// urzua's own adapter builds it; `None` for an MCP call of any other shape than
+    /// a plain `path` and `content`.
     fn neutral_verdict(&self, payload: &str) -> Option<Value> {
         let p: Value = serde_json::from_str(payload).unwrap();
         let input = &p["tool_input"];
-        let path = input["file_path"].as_str()?;
-        let content = match p["tool_name"].as_str()? {
-            "Write" => input["content"].as_str().unwrap_or("").to_string(),
-            "Edit" if input["replace_all"] != true => {
-                let (old, new) = (input["old_string"].as_str()?, input["new_string"].as_str()?);
-                std::fs::read_to_string(path).ok()?.replacen(old, new, 1)
+        let mcp = p["tool_name"].as_str().unwrap().starts_with("mcp__");
+        let key = if mcp { "path" } else { "file_path" };
+        let path = input[key].as_str().filter(|p| p.trim() == *p)?;
+        if mcp && !(input["content"].is_string() && input.as_object()?.len() == 2) {
+            return None;
+        }
+        let before = || std::fs::read_to_string(path).unwrap();
+        let replaced = |text: String, e: &Value| {
+            let (old, new) = (e["old_string"].as_str(), e["new_string"].as_str());
+            let (old, new) = (old.unwrap_or(""), new.unwrap_or(""));
+            match e["replace_all"] == true {
+                true => text.replace(old, new),
+                false => text.replacen(old, new, 1),
             }
-            _ => return None,
+        };
+        let content = match p["tool_name"].as_str().unwrap() {
+            "Edit" => replaced(before(), input),
+            "MultiEdit" => input["edits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .fold(before(), replaced),
+            _ => input["content"].as_str().unwrap_or("").to_string(),
         };
         let subagent = p["agent_id"].as_str().is_some_and(|a| !a.is_empty());
-        let request = json!({
+        let mut request = json!({
             "event": "edit", "tool": p["tool_name"], "paths": [path], "content": content,
             "actor": "agent", "cwd": p["cwd"], "project_dir": self.project,
-            "ask": {"available": p["permission_mode"] == "default" && !subagent, "why_not": "", "question": false},
         });
+        if !mcp {
+            request["ask"] = json!({"available": p["permission_mode"] == "default" && !subagent, "why_not": "", "question": false});
+        }
         let mut run = common::released_urzua();
         run.args(["harness", "run", "edit"]);
         let out = common::with_stdin(&mut self.command(run), request.to_string().as_bytes());
-        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-        Some(v["verdict"].clone())
+        Some(serde_json::from_slice(&out.stdout).unwrap())
     }
 }
 
@@ -171,6 +196,69 @@ fn decision(stdout: &str) -> String {
     let v: Value = serde_json::from_str(stdout).unwrap_or_default();
     let d = &v["hookSpecificOutput"]["permissionDecision"];
     d.as_str().unwrap_or("none").to_string()
+}
+
+fn reason(stdout: &str) -> String {
+    let v: Value = serde_json::from_str(stdout).unwrap_or_default();
+    let d = &v["hookSpecificOutput"]["permissionDecisionReason"];
+    d.as_str().unwrap_or("").to_string()
+}
+
+/// What the kit's `short` refusal lost of urzua's verdict, or put into urzua's mouth;
+/// else `None`. It is read by the verdict's own fields. The first finding stands on
+/// a line of its own as urzua's hook lists it, and so does the one whose message may
+/// hold a command; with two such messages urzua's text should have been relayed. The
+/// other lines are the kit's, name every rule and hold no command. A refusal without
+/// findings names the file, the group and who can make the change.
+fn left_out(verdict: &Value, root: &str, short: &str) -> Option<String> {
+    let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let findings = verdict["findings"].as_array().cloned().unwrap_or_default();
+    let Some(first) = findings.first() else {
+        let who = ["a person", "both groups approve"];
+        if !who.iter().any(|w| short.contains(w)) {
+            return Some("who can make the change".to_string());
+        }
+        let path = text(&verdict["path"]);
+        let path = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .trim_start_matches('/');
+        let full = text(&verdict["message"]);
+        let gate = full.starts_with("urzua harness (acceptance)");
+        let group = full.split("by '").nth(1).filter(|_| gate);
+        let group = group.and_then(|g| g.split('\'').next());
+        let parts = [
+            path.to_string(),
+            group.map_or(String::new(), |g| format!("'{g}'")),
+        ];
+        return parts.into_iter().find(|p| !short.contains(p.as_str()));
+    };
+    let commands = |f: &&Value| text(&f["message"]).contains("`urzua ");
+    if findings.iter().filter(commands).count() > 1 {
+        return Some("a second message that may hold a command".to_string());
+    }
+    let line = |f: &Value| {
+        let at = f["line"]
+            .as_u64()
+            .map_or("-".to_string(), |l| l.to_string());
+        let (file, rule) = (text(&f["file"]), text(&f["rule"]));
+        format!("  {file}:{at}: [{rule}] {}", text(&f["message"]))
+    };
+    let mut wanted = vec![line(first)];
+    wanted.extend(findings[1..].iter().filter(commands).map(line));
+    let lines: Vec<&str> = short.lines().collect();
+    if lines.len() != wanted.len() + 2 || lines[0] != "urzua refused this edit:" {
+        return Some("a line for each".to_string());
+    }
+    if let Some(lost) = wanted.iter().zip(&lines[1..]).find(|(w, l)| w != *l) {
+        return Some(lost.0.clone());
+    }
+    let own = lines[lines.len() - 1];
+    if own.contains('`') || own.contains("urzua") {
+        return Some(format!("words that are not urzua's: {own}"));
+    }
+    let mut rules = findings[1..].iter().map(|f| text(&f["rule"]));
+    rules.find(|r| !own.contains(r.as_str()))
 }
 
 /// `text` without the random ids of urzua's in-session question.
@@ -435,12 +523,38 @@ fn a_planted_difference_is_told_from_a_difference_in_wording() {
     let judged = json!({"route": "judge"});
     let of = |line: &Value, ours: &str, theirs: &str| session.outcome(&mcp, line, ours, theirs);
     assert_eq!(of(&judged, "", ""), Outcome::Same);
-    assert_eq!(of(&judged, &deny("a"), &deny("b")), Outcome::WordingOnly);
+    assert_eq!(
+        of(&judged, &deny("a person"), &deny("b")),
+        Outcome::WordingOnly
+    );
     for (line, ours, theirs) in [
         (&judged, String::new(), deny("b")),
         (&judged, deny("a"), String::new()),
         (&json!({"route": "urzua-harness"}), deny("a"), deny("b")),
     ] {
         assert!(matches!(of(line, &ours, &theirs), Outcome::Different(_)));
+    }
+}
+
+#[test]
+fn a_short_refusal_that_loses_a_finding_or_speaks_for_urzua_is_a_difference() {
+    let pin = "the pin on 'a' changed with no row; re-pin with `urzua fix --rebaseline --apply`";
+    let status = "Status 'x' ; then run `urzua fix --apply` (\"' is not declared for type 'adr'";
+    let of = |messages: &[&str], short: &str| {
+        let f = |m: &&str| json!({"file": "a.md", "rule": "a.rule", "message": m});
+        let findings: Vec<Value> = messages.iter().map(f).collect();
+        left_out(&json!({ "findings": findings }), "/", short)
+    };
+    let end = "Change your edit accordingly, then try again.";
+    for message in [pin, status] {
+        let whole = format!("urzua refused this edit:\n  a.md:-: [a.rule] {message}\n{end}");
+        assert_eq!(of(&[message], &whole), None);
+        assert!(of(&[message], &whole.replace("; ", ".\n")).is_some());
+        assert!(of(&[message], &whole.replace(end, "Run `urzua fix`.")).is_some());
+        assert_eq!(of(&[message, "x"], &whole).as_deref(), Some("a.rule"));
+        let named = whole.replace(end, "Leave none (a.rule).");
+        assert_eq!(of(&[message, "x"], &named), None);
+        assert!(of(&["x", message], &named).is_some());
+        assert!(of(&[status, pin], &named).is_some());
     }
 }

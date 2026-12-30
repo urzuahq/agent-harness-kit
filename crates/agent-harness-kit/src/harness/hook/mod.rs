@@ -9,6 +9,7 @@ mod hook_json;
 mod log;
 mod place;
 mod refusal;
+pub mod settings;
 mod shadow;
 mod urzua;
 
@@ -36,9 +37,13 @@ pub fn handles(adapter: &str, event: &str) -> bool {
     adapter == claude_code::NAME && claude_code::EVENTS.contains(&event)
 }
 
+/// What the hook prints when it has nothing to say: an answer the host reads as
+/// none, which an empty stdout cannot be told from a kit that failed.
+const SILENT: &[u8] = b"{}\n";
+
 /// Judges the edit on stdin and prints the host's answer, then logs it: the
-/// answer never waits for the log.
-pub fn run() {
+/// answer never waits for the log. False when the answer could not be printed.
+pub fn run() -> bool {
     let payload = stdin();
     let started = Instant::now();
     let answered = guarded(|| {
@@ -51,9 +56,11 @@ pub fn run() {
         None => (None, panicked()),
     };
     let mut stdout = std::io::stdout();
-    let _ = stdout
-        .write_all(&answer.stdout)
-        .and_then(|()| stdout.flush());
+    let said = match &answer.stdout[..] {
+        b"" => SILENT,
+        said => said,
+    };
+    let printed = stdout.write_all(said).and_then(|()| stdout.flush()).is_ok();
     let log = std::env::var_os(LOG_ENV).filter(|f| !f.is_empty());
     guarded(|| {
         if let Some(file) = log {
@@ -70,6 +77,7 @@ pub fn run() {
             log::append(Path::new(&file), "edit answered", line);
         }
     });
+    printed
 }
 
 fn panicked() -> Answer {

@@ -277,6 +277,27 @@ pub fn names_a_timeout(root: &Path) -> bool {
     super::file::read(&root.join(CONFIG)).is_some_and(|t| t.contains("hook_timeout_seconds"))
 }
 
+/// Whether `text` is a key or a value of the configuration.
+pub fn declares(root: &Path, text: &str) -> bool {
+    fn holds(v: &Value, text: &str) -> bool {
+        match v {
+            Value::String(s) => s == text,
+            Value::Sequence(s) => s.iter().any(|v| holds(v, text)),
+            Value::Mapping(m) => m.iter().any(|(k, v)| holds(k, text) || holds(v, text)),
+            _ => false,
+        }
+    }
+    parsed(&root.join(CONFIG)).is_some_and(|doc| holds(&doc, text))
+}
+
+/// Whether a configuration at or above `dir` sets the hook's time, or may, being one
+/// that cannot be read.
+pub fn may_set_the_timeout(dir: &Path) -> bool {
+    dir.ancestors().any(|d| {
+        names_a_timeout(d) || is_there(&d.join(CONFIG)) && parsed(&d.join(CONFIG)).is_none()
+    })
+}
+
 /// What the configuration says that decides how an edit is judged.
 pub struct Settings {
     /// `harness.guardrails.protected-paths.judge` is set.

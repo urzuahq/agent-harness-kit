@@ -118,7 +118,7 @@ fn kit(file: &Path, payload: &[u8], deadline: Instant) -> Result<Kit, String> {
     );
     let log = super::file::read(&beside).unwrap_or_default();
     let _ = std::fs::remove_file(&beside);
-    let out = ran.map_err(|fail| match fail {
+    let mut out = ran.map_err(|fail| match fail {
         Fail::TimedOut => "the kit did not end in time",
         Fail::Killed => "the kit was killed",
         Fail::DidNotStart => "the kit could not be started",
@@ -126,6 +126,9 @@ fn kit(file: &Path, payload: &[u8], deadline: Instant) -> Result<Kit, String> {
     let log: Value = serde_json::from_str(&log).unwrap_or_default();
     if log["failed"] == true {
         return Err(log["why"].as_str().unwrap_or("the kit failed").to_string());
+    }
+    if out.stdout == super::SILENT {
+        out.stdout.clear();
     }
     if out.code != 0 || !answers(&out.stdout) || log["route"].is_null() {
         return Err("the kit gave no answer".to_string());

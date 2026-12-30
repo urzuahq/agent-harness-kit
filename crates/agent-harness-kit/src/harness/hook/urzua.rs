@@ -127,7 +127,7 @@ impl Urzua {
 
 /// The command `urzua harness install` writes for the edit hook. A test holds it
 /// to what the installed urzua writes.
-const INSTALLED: &str = include_str!("installed-hook.sh");
+pub const INSTALLED: &str = include_str!("installed-hook.sh");
 
 /// The shells a host runs a hook's command with. Which of them this host uses
 /// cannot be seen from here.

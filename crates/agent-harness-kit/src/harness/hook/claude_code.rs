@@ -56,6 +56,19 @@ pub struct Edit {
     input: J,
 }
 
+#[cfg(test)]
+impl Edit {
+    pub fn for_test(path: &str) -> Edit {
+        Edit {
+            tool: "Write".to_string(),
+            path: path.to_string(),
+            content: String::new(),
+            ask: None,
+            input: J::Null,
+        }
+    }
+}
+
 pub struct Ask {
     /// Why the host shows no prompt for this call; `None` when it does.
     pub why_not: Option<&'static str>,
