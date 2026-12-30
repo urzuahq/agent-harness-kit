@@ -550,9 +550,10 @@ fn fifo(at: &Path) {
 
 /// Runs `c` with `payload`, and fails when it outlives the host's 120 seconds.
 fn within_the_hosts_time(mut c: Command, payload: &Value) -> Output {
-    let mut timed = Command::new("timeout");
+    // macOS has no `timeout`; the alarm outlives the exec.
+    let mut timed = Command::new("perl");
     timed
-        .args(["-s", "KILL", "120"])
+        .args(["-e", "alarm 120; exec @ARGV"])
         .arg(c.get_program())
         .args(c.get_args());
     for (k, v) in c.get_envs() {
