@@ -264,7 +264,7 @@ A kit that answers the call at the start of a session and fails only on real edi
 reported to nobody: urzua's hook decides, and the edit's entry says nothing. The kit's log, where it is
 on, then has no line for the edit.
 
-Also the same for both: a file that changes between the check and the write. Claude Code 2.1.341 applies
+Also the same for both: a file that changes between the check and the write. Claude Code (2.1.341 and 2.1.358) applies
 the checked edit to the file as it is by then, so what it leaves holds a change that no hook judged. No
 hook that runs before the write can prevent it. The pull request check judges the result.
 
