@@ -2,8 +2,8 @@ name: install urzua
 description: >-
   Puts the urzua the kit is tested against first on PATH: the release
   ci/urzua.pin names, checked against its SHA-256, or a build of urzua's main.
-  The pin is that file's one line, `<version> <sha256>`, and an upgrade is a
-  change to it alone.
+  The pin is that file's line for the machine, `<version> <sha256> <target>`, and
+  an upgrade is a change to that file alone.
 
 inputs:
   main:
@@ -19,11 +19,11 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        read -r version sha256 < "$GITHUB_WORKSPACE/ci/urzua.pin"
-        target=x86_64-unknown-linux-gnu
+        target=$(rustc -vV | sed -n 's/^host: //p')
+        read -r version sha256 _ < <(grep " $target\$" "$GITHUB_WORKSPACE/ci/urzua.pin")
         mkdir -p "$RUNNER_TEMP/urzua" && cd "$RUNNER_TEMP/urzua"
         curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o urzua.tgz "https://github.com/urzuahq/urzua/releases/download/v$version/urzua-$target.tar.gz"
-        echo "$sha256  urzua.tgz" | sha256sum -c -
+        echo "$sha256  urzua.tgz" | shasum -a 256 -c -
         tar -xzf urzua.tgz
         echo "$PWD/urzua-$target" >> "$GITHUB_PATH"
         "$PWD/urzua-$target/urzua" --version

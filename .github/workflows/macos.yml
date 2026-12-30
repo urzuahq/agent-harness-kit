@@ -1,0 +1,36 @@
+name: macos
+
+# The tests on macOS, whose bash and tools differ. Not part of `ci`, so a merge
+# does not wait for a runner.
+
+on:
+  pull_request:
+    paths:
+      - crates/**
+      - ci/urzua.pin
+      - .github/actions/install-urzua/**
+      - .github/workflows/macos.yml
+  workflow_dispatch:
+  schedule:
+    - cron: "13 5 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: ./.github/actions/install-urzua
+      - name: the settings entry, in the shells of macOS
+        run: cargo test --locked --test settings -- --nocapture
+      - run: cargo test --locked --no-fail-fast
