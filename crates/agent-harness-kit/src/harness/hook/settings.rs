@@ -13,8 +13,9 @@ use super::{claude_code, place, TIMEOUT};
 pub fn text() -> Result<String, &'static str> {
     let here = std::env::current_dir().map_err(|_| "the current directory cannot be read")?;
     let hook = if place::may_set_the_timeout(&here) {
-        let urzua = Urzua::plain(Instant::now() + Duration::from_secs(TIMEOUT));
-        urzua.and_then(|u| u.hook_timeout(&here)).ok_or("the configuration here may set harness.limits.hook_timeout_seconds, and no urzua on PATH says what it makes of it, so the timeout the entry needs is not known; run this where `urzua harness limits` works")?
+        let limit = Duration::from_secs(TIMEOUT);
+        let urzua = Urzua::plain(Instant::now() + limit).ok_or("the configuration here may set harness.limits.hook_timeout_seconds, and no urzua to ask was found on PATH, so the timeout the entry needs is not known")?;
+        urzua.hook_timeout(&here).ok_or("the configuration here may set harness.limits.hook_timeout_seconds, and urzua did not say to what, so the timeout the entry needs is not known; `urzua harness limits` says why")?
     } else {
         TIMEOUT
     };
@@ -29,13 +30,13 @@ pub fn text() -> Result<String, &'static str> {
 /// anything but an answer of the kit's hands the same payload to the command of
 /// urzua's installed hook.
 ///
-/// The first commands undo what the environment can set: a name it exports, or
-/// `allexport`, would put the payload into the environment of every child, where a
-/// large one stops them from starting; the functions and aliases of the user's stand
-/// in for the two commands that carry the payload.
+/// The first commands undo what the environment can set: an exported name of the
+/// entry's, or `allexport`, would put the payload into the environment of every
+/// child, where a large one stops them from starting; and the user's functions and
+/// aliases stand in for the two commands that carry the payload.
 fn command() -> String {
     format!(
-        r#"set +aeu; unset p o; unset -f cat printf 2>/dev/null; p=$(\cat); if o=$(\printf '%s' "$p" | agent-harness-kit hook {} edit); then case $o in '{{}}'|'{{"hookSpecificOutput": {{"hookEventName": "'*'}}}}'|'{{"systemMessage": "'*'}}') \printf '%s\n' "$o"; exit 0;; esac; fi; \printf '%s' "$p" | {{ {}; }}"#,
+        r#"set +aeu; unset ahk_in ahk_out; unset -f cat printf 2>/dev/null; ahk_in=$(\cat); if ahk_out=$(\printf '%s' "$ahk_in" | agent-harness-kit hook {} edit); then case $ahk_out in '{{}}'|'{{"hookSpecificOutput": {{"hookEventName": "'*'}}}}'|'{{"systemMessage": "'*'}}') \printf '%s\n' "$ahk_out"; exit 0;; esac; fi; \printf '%s' "$ahk_in" | {{ {}; }}"#,
         claude_code::NAME,
         urzua::INSTALLED.trim_end()
     )

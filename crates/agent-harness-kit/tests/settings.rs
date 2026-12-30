@@ -72,17 +72,23 @@ fn the_timeout_is_twice_the_time_the_configuration_gives_the_hook() {
         .unwrap();
     let out = String::from_utf8(out.stdout).unwrap();
     assert_eq!(entry(&out)["timeout"], 600);
-    let out = common::kit()
-        .args(["settings", "claude-code"])
-        .env("PATH", "/usr/bin:/bin")
-        .current_dir(bench.repo())
-        .output()
-        .unwrap();
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(out.status.code(), Some(2), "{report}");
-    assert_eq!(report["status"], "not-run", "{report}");
-    let error = report["error"].as_str().unwrap();
-    assert!(error.contains("hook_timeout_seconds"), "{report}");
+    let refused = |path: Option<&str>, why: &str| {
+        let mut c = common::kit();
+        c.args(["settings", "claude-code"])
+            .current_dir(bench.repo());
+        c.envs(path.map(|p| ("PATH", p)));
+        let out = c.output().unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{report}");
+        assert_eq!(report["status"], "not-run", "{report}");
+        assert!(report["error"].as_str().unwrap().contains(why), "{report}");
+    };
+    refused(Some("/usr/bin:/bin"), "no urzua to ask was found on PATH");
+    for broken in ["record_types: [", "schema_version: 2\nharness: !x {}\n"] {
+        std::fs::write(bench.repo().join(".urzua/config.yaml"), broken).unwrap();
+        refused(Some("/usr/bin:/bin"), "no urzua to ask was found on PATH");
+        refused(None, "urzua did not say to what");
+    }
 }
 
 /// The shells a host may run the entry in, as far as this machine has them.
@@ -186,7 +192,17 @@ fn decision(stdout: &str) -> String {
 }
 
 /// The ways the kit can fail, each a file named as the kit. `$REAL` is the kit.
-const FAILURES: [(&str, u32, &str); 12] = [
+const FAILURES: [(&str, u32, &str); 14] = [
+    (
+        "the start of a refusal",
+        0o755,
+        "cat >/dev/null; printf '{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permission'",
+    ),
+    (
+        "the start of a message",
+        0o755,
+        "cat >/dev/null; printf '{\"systemMessage\": \"urzua'",
+    ),
     (
         "an answer and a failed exit",
         0o755,
@@ -288,7 +304,7 @@ type Environment = (&'static str, Vec<&'static str>, Vec<(&'static str, String)>
 
 /// What a user's environment can hold that changes what a shell does.
 fn environments(bench: &Bench) -> Vec<Environment> {
-    let rc = "alias cat='echo alias'\ncat() { echo function; }\nprintf() { echo function; }\nexport p=1 o=1\nset -aeu\n";
+    let rc = "alias cat='echo alias'\ncat() { echo function; }\nprintf() { echo function; }\nexport ahk_in=1 ahk_out=1\nreadonly p=1\nset -aeu\n";
     std::fs::write(
         bench.root.join("bash_env"),
         format!("shopt -s expand_aliases\n{rc}"),
@@ -299,12 +315,12 @@ fn environments(bench: &Bench) -> Vec<Environment> {
     let var = |k, v: &str| (k, v.to_string());
     vec![
         (
-            "p and o are exported",
+            "the entry's names are exported",
             vec![],
-            vec![var("p", "1"), var("o", "1")],
+            vec![var("ahk_in", "1"), var("ahk_out", "1")],
         ),
         ("set -a", vec!["-a"], vec![]),
-        ("set -aefu", vec!["-aefu"], vec![var("p", "1")]),
+        ("set -aefu", vec!["-aefu"], vec![var("ahk_in", "1")]),
         (
             "SHELLOPTS",
             vec![],
@@ -348,10 +364,12 @@ fn a_large_edit_is_judged_whatever_the_environment_holds() {
     for shell in shells() {
         for (name, flags, vars) in environments(&bench) {
             for (wanted, payload) in &edits {
-                for there in [true, false] {
+                for (there, garbage) in [(true, false), (false, false), (false, true)] {
                     let _ = std::fs::remove_file(&kit);
                     if there {
                         std::os::unix::fs::symlink(real, &kit).unwrap();
+                    } else if garbage {
+                        common::executable(&kit, "exec cat");
                     }
                     let mut c = Command::new(&shell);
                     c.args(&flags).envs(vars.iter().map(|(k, v)| (k, v)));

@@ -180,14 +180,13 @@ fn a_refusal_is_one_sentence_of_reason_and_one_of_what_to_do() {
         ),
         (
             repo.write(ADR, &blank),
-            "urzua refused this edit: no header-shaped region found -- required fields [\"Status\"] cannot be checked",
+            "urzua refused this edit:\n  docs/adr/ADR-1-a.md:-: [header.required-fields] no header-shaped region found -- required fields [\"Status\"] cannot be checked",
         ),
     ] {
         let (out, line) = repo.hook(&payload);
         assert_eq!((&line["route"], &line["verdict"]), (&json!("judge"), &json!("block")), "{line}");
         let text = refusal(&out);
         assert!(text.starts_with(wanted), "{text}");
-        assert!(!text.contains('\n'), "{text}");
         assert_eq!(refusal(&repo.own_hook(&payload)), line["detail"], "the log keeps urzua's text");
     }
 }
@@ -927,16 +926,13 @@ fn the_text_of_a_record_is_never_an_instruction_of_urzuas() {
         let text = refusal(&out);
         assert_eq!(line["route"], "judge", "{line}");
         let detail = line["detail"].as_str().unwrap();
-        // All of the record's words stand inside urzua's own sentence.
-        let at = text.find(own).unwrap_or_else(|| panic!("{text}"));
-        let start = "urzua refused this edit: ".len();
-        let end = text
-            .rfind(". Change your edit")
-            .or(text.rfind(". Give '"))
-            .unwrap();
-        assert!(start < at && at < end, "{text}");
-        assert!(detail.contains(&text[start..end]), "{text}\n{detail}");
-        assert_eq!(text.matches("`urzua ").count(), 1, "{text}");
+        // The record's words stand in urzua's line and nowhere else.
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert_eq!(lines[0], "urzua refused this edit:");
+        assert!(lines[1].contains(own), "{text}");
+        assert!(detail.contains(lines[1]), "{text}\n{detail}");
+        assert!(!lines[2].contains(['`', ';']), "{text}");
     }
 }
 

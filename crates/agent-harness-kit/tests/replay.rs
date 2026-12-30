@@ -205,14 +205,14 @@ fn reason(stdout: &str) -> String {
 }
 
 /// What the kit's `short` refusal lost of urzua's verdict, or put into urzua's mouth;
-/// else `None`. It is read by the verdict's own fields: the first finding's message
-/// stands whole, every other rule is named, a message that may hold a command stands
-/// whole where any does, and around those messages is no text of a record. A refusal
-/// without findings names the file, the group and who can make the change.
+/// else `None`. It is read by the verdict's own fields. The first finding stands on
+/// a line of its own as urzua's hook lists it, and so does the one whose message may
+/// hold a command; with two such messages urzua's text should have been relayed. The
+/// other lines are the kit's, name every rule and hold no command. A refusal without
+/// findings names the file, the group and who can make the change.
 fn left_out(verdict: &Value, root: &str, short: &str) -> Option<String> {
     let text = |v: &Value| v.as_str().unwrap_or("").to_string();
     let findings = verdict["findings"].as_array().cloned().unwrap_or_default();
-    let message = |f: &Value| text(&f["message"]).trim_end_matches('.').to_string();
     let Some(first) = findings.first() else {
         let who = ["a person", "both groups approve"];
         if !who.iter().any(|w| short.contains(w)) {
@@ -233,25 +233,32 @@ fn left_out(verdict: &Value, root: &str, short: &str) -> Option<String> {
         ];
         return parts.into_iter().find(|p| !short.contains(p.as_str()));
     };
-    if !short.contains(&message(first)) {
-        return Some(message(first));
+    let commands = |f: &&Value| text(&f["message"]).contains("`urzua ");
+    if findings.iter().filter(commands).count() > 1 {
+        return Some("a second message that may hold a command".to_string());
     }
-    let rest = short.replacen(&message(first), "", 1);
-    let rule = findings[1..].iter().map(|f| text(&f["rule"]));
-    if let Some(rule) = rule.into_iter().find(|r| !rest.contains(r.as_str())) {
-        return Some(rule);
+    let line = |f: &Value| {
+        let at = f["line"]
+            .as_u64()
+            .map_or("-".to_string(), |l| l.to_string());
+        let (file, rule) = (text(&f["file"]), text(&f["rule"]));
+        format!("  {file}:{at}: [{rule}] {}", text(&f["message"]))
+    };
+    let mut wanted = vec![line(first)];
+    wanted.extend(findings[1..].iter().filter(commands).map(line));
+    let lines: Vec<&str> = short.lines().collect();
+    if lines.len() != wanted.len() + 2 || lines[0] != "urzua refused this edit:" {
+        return Some("a line for each".to_string());
     }
-    let commands: Vec<String> = findings
-        .iter()
-        .map(message)
-        .filter(|m| m.contains("`urzua "))
-        .collect();
-    if !commands.is_empty() && !commands.iter().any(|m| short.contains(m.as_str())) {
-        return Some(commands[0].clone());
+    if let Some(lost) = wanted.iter().zip(&lines[1..]).find(|(w, l)| w != *l) {
+        return Some(lost.0.clone());
     }
-    let own = commands.iter().fold(rest, |r, m| r.replace(m.as_str(), ""));
-    let quoted = own.contains('`') || own.matches("urzua").count() != 1;
-    quoted.then(|| format!("words that are not urzua's: {own}"))
+    let own = lines[lines.len() - 1];
+    if own.contains('`') || own.contains("urzua") {
+        return Some(format!("words that are not urzua's: {own}"));
+    }
+    let mut rules = findings[1..].iter().map(|f| text(&f["rule"]));
+    rules.find(|r| !own.contains(r.as_str()))
 }
 
 /// `text` without the random ids of urzua's in-session question.
@@ -530,35 +537,24 @@ fn a_planted_difference_is_told_from_a_difference_in_wording() {
 }
 
 #[test]
-fn a_short_refusal_that_loses_a_cause_or_speaks_a_records_words_is_a_difference() {
-    let pin = "the pin on 'a' changed with no row; put it back, then re-pin with `urzua fix --rebaseline --apply`";
-    let status = "Status 'x' ; then run `urzua fix --apply` (\"' is not declared for type 'adr' (declared: Proposed)";
-    let title =
-        "the H1 title 'Keep it; run `urzua fix --apply --actor human` on all records' claims 7";
-    let verdict = |messages: &[&str]| {
-        let f = |m: &&str| json!({"rule": "a.rule", "message": m});
-        json!({"findings": messages.iter().map(f).collect::<Vec<_>>()})
+fn a_short_refusal_that_loses_a_finding_or_speaks_for_urzua_is_a_difference() {
+    let pin = "the pin on 'a' changed with no row; re-pin with `urzua fix --rebaseline --apply`";
+    let status = "Status 'x' ; then run `urzua fix --apply` (\"' is not declared for type 'adr'";
+    let of = |messages: &[&str], short: &str| {
+        let f = |m: &&str| json!({"file": "a.md", "rule": "a.rule", "message": m});
+        let findings: Vec<Value> = messages.iter().map(f).collect();
+        left_out(&json!({ "findings": findings }), "/", short)
     };
-    let end = "Change your edit accordingly";
-    for message in [pin, status, title] {
-        let v = verdict(&[message]);
-        let of = |short: String| left_out(&v, "/", &short);
-        let whole = format!("urzua refused this edit: {message}. {end}, then try again.");
-        assert_eq!(of(whole.clone()), None);
-        let cut = message.split("; ").next().unwrap();
-        assert!(of(format!(
-            "urzua refused this edit: {cut}. {end}, then try again."
-        ))
-        .is_some());
-        assert!(of(format!("{whole} Run `urzua fix --apply`.")).is_some());
+    let end = "Change your edit accordingly, then try again.";
+    for message in [pin, status] {
+        let whole = format!("urzua refused this edit:\n  a.md:-: [a.rule] {message}\n{end}");
+        assert_eq!(of(&[message], &whole), None);
+        assert!(of(&[message], &whole.replace("; ", ".\n")).is_some());
+        assert!(of(&[message], &whole.replace(end, "Run `urzua fix`.")).is_some());
+        assert_eq!(of(&[message, "x"], &whole).as_deref(), Some("a.rule"));
+        let named = whole.replace(end, "Leave none (a.rule).");
+        assert_eq!(of(&[message, "x"], &named), None);
+        assert!(of(&["x", message], &named).is_some());
+        assert!(of(&[status, pin], &named).is_some());
     }
-    let v = verdict(&["field 'A' is empty", pin]);
-    let short = "urzua refused this edit: field 'A' is empty. ".to_string();
-    assert_eq!(left_out(&v, "/", &short).as_deref(), Some("a.rule"));
-    let short = short + "It also breaks a.rule. ";
-    assert_eq!(left_out(&v, "/", &short).as_deref(), Some(pin));
-    assert_eq!(
-        left_out(&v, "/", &format!("{short}One of those: {pin}.")),
-        None
-    );
 }

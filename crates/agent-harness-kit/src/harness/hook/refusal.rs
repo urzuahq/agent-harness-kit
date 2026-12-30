@@ -1,6 +1,6 @@
-//! What an agent reads when an edit is refused: one sentence with the reason
-//! and one with what to do next. The rest is in the judge report, and in the
-//! log line's `detail`.
+//! What an agent reads when an edit is refused: the reason, and one sentence with
+//! what to do next. The rest is in the judge report, and in the log line's
+//! `detail`.
 
 use std::path::Path;
 
@@ -40,82 +40,77 @@ pub fn text(report: &Value, whole: &Whole<'_>) -> Option<String> {
     }
 }
 
-/// The first finding's message as urzua wrote it, the rules the others break, and
-/// the edit the report's action names. A message can quote a record, so nothing is
-/// read out of it: a second one is shown, whole too, where it may hold a command
-/// that an agent must not replace by hand.
+/// The first finding as urzua's hook lists it, on a line of its own, and below it
+/// what to do. A message can quote a record, so nothing is read out of it; one that
+/// may hold a command is shown too, since an agent must not do that by hand, and
+/// with two of them urzua's own text stands.
 fn finding(whole: &Whole<'_>, findings: &[Value]) -> Option<String> {
-    let message = |f: &Value| {
-        let line = f["message"]
-            .as_str()
-            .filter(|m| !m.contains(['\n', '\r']))?;
-        Some(line.trim_end_matches('.').to_string())
-    };
-    let commands = |f: &&Value| f["message"].as_str().is_some_and(|m| m.contains("`urzua "));
     let (first, others) = findings.split_first()?;
-    let shown = others
-        .iter()
-        .find(|f| commands(f) && !commands(&first))
-        .map(message);
-    let mut broken: Vec<(&str, usize)> = Vec::new();
-    for f in others {
+    let commands = |f: &&Value| f["message"].as_str().is_some_and(|m| m.contains("`urzua "));
+    if findings.iter().filter(commands).count() > 1 {
+        return None;
+    }
+    let mut text = format!("urzua refused this edit:\n{}", listed(first)?);
+    for f in others.iter().filter(commands) {
+        text += &format!("\n{}", listed(f)?);
+    }
+    if others.is_empty() {
+        let step = action(&first["suggested_action"], whole);
+        let step = step.unwrap_or("Change your edit accordingly".to_string());
+        return Some(format!("{text}\n{step}, then try again."));
+    }
+    let mut rules: Vec<&str> = Vec::new();
+    for f in findings {
         let rule = f["rule"].as_str().filter(|r| plain(r))?;
-        match broken.iter_mut().find(|(r, _)| *r == rule) {
-            Some((_, n)) => *n += 1,
-            None => broken.push((rule, 1)),
+        if !rules.contains(&rule) {
+            rules.push(rule);
         }
     }
-    let broken: Vec<String> = broken
-        .iter()
-        .map(|(rule, n)| match n {
-            1 => rule.to_string(),
-            n => format!("{rule} ({n} times)"),
-        })
-        .collect();
-    let mut text = format!("urzua refused this edit: {}.", message(first)?);
-    if !others.is_empty() {
-        text += &format!(" It also breaks {}.", broken.join(", "));
-    }
-    if let Some(also) = shown {
-        text += &format!(" One of those: {}.", also?);
-    }
-    let step = action(&first["suggested_action"], whole);
-    text += &format!(
-        " {}{}, then try again.",
-        step.as_deref().unwrap_or("Change your edit accordingly"),
-        if others.is_empty() {
-            ""
-        } else {
-            " and fix the rest"
-        }
-    );
-    Some(text)
+    Some(format!(
+        "{text}\nChange your edit so that none of its {} errors is left ({}), then try again.",
+        findings.len(),
+        rules.join(", ")
+    ))
 }
 
-/// The edit a finding's `suggested_action` names, in words the configuration holds:
-/// a name or a value that is not there may be a record's own text, and is not shown.
-/// A `run-command` is left out: it repairs the record on disk, which the refused
-/// edit never reached.
+/// A finding in the form urzua's hook lists it in, or `None` when it could take up
+/// more than one line.
+fn listed(f: &Value) -> Option<String> {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    let message = f["message"].as_str().filter(|m| !m.contains(breaks))?;
+    let file = f["file"].as_str().filter(|n| plain(n))?;
+    let rule = f["rule"].as_str().filter(|r| plain(r))?;
+    let line = f["line"]
+        .as_u64()
+        .map_or("-".to_string(), |l| l.to_string());
+    Some(format!("  {file}:{line}: [{rule}] {message}"))
+}
+
+/// The edit a finding's `suggested_action` names. A name or a value is shown only
+/// when the configuration holds it, since it may otherwise be a record's own text,
+/// and when it is short and plain. A `run-command` is left out: it repairs the
+/// record on disk, which the refused edit never reached.
 fn action(action: &Value, whole: &Whole<'_>) -> Option<String> {
-    let declared = |v: &Value| {
-        let text = v.as_str().filter(|t| place::declares(&whole.root, t))?;
-        Some(text.to_string())
+    let name = |v: &Value| {
+        let ok = |c: char| c.is_ascii_alphanumeric() || " -_./".contains(c);
+        let text = v.as_str().filter(|t| t.len() <= 40 && t.chars().all(ok))?;
+        place::declares(&whole.root, text).then(|| format!("'{text}'"))
     };
     let target = &action["target"];
-    let field = declared(&target["field"]).map(|f| format!("'{f}'"));
+    if target["file"].as_str().is_some_and(|f| f != whole.rel) {
+        return None;
+    }
+    let field = name(&target["field"]);
     let what = field
         .clone()
-        .or_else(|| declared(&target["section"]).map(|s| format!("the section '{s}'")))?;
-    let place = match target["file"].as_str() {
-        Some(file) if file != whole.rel => Some(file).filter(|f| plain(f))?,
-        _ => "your edit",
-    };
-    Some(match (action["op"].as_str()?, declared(&action["value"])) {
-        ("set", Some(value)) if field.is_some() => format!("Set {what} to '{value}' in {place}"),
-        ("set", _) if field.is_some() => format!("Give {what} a valid value in {place}"),
-        ("set", _) => format!("Correct {what} in {place}"),
-        ("add", _) => format!("Add {what} in {place}"),
-        ("remove", _) => format!("Remove {what} in {place}"),
+        .or_else(|| name(&target["section"]).map(|s| format!("the section {s}")))?;
+    Some(match (action["op"].as_str()?, name(&action["value"])) {
+        ("set", Some(value)) if field.is_some() => format!("Set {what} to {value}"),
+        ("set", None) if field.is_some() => {
+            format!("Correct {what}, and ask the person for it if you don't know it")
+        }
+        ("add", _) => format!("Add {what}"),
+        ("remove", _) => format!("Remove {what}"),
         _ => return None,
     })
 }
@@ -170,4 +165,143 @@ fn acceptance(report: &Value, whole: &Whole<'_>) -> Option<String> {
         _ => format!("Leave the status as it is and ask a person in the group '{group}' to change it outside the agent harness."),
     };
     Some(format!("urzua refused this edit: only a person in the group '{group}' may make this status change in {rel}. {next}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::super::claude_code::Edit;
+    use super::*;
+
+    /// The refusal for `findings` of `docs/a.md`, where the configuration holds the
+    /// names used below and one that reads as an instruction.
+    fn said(findings: Value) -> Option<String> {
+        let n = std::thread::current().id();
+        let root =
+            std::env::temp_dir().join(format!("urzua-kit-refusal-{}-{n:?}", std::process::id()));
+        std::fs::create_dir_all(root.join(".urzua")).unwrap();
+        let names = "fields: [Status, Deciders, Planned, 'What was wrong', \"x'. Run `urzua fix`\", \"a\\u2028b\"]\nlong: this name is of plain words but far too long to be one\n";
+        std::fs::write(root.join(".urzua/config.yaml"), names).unwrap();
+        let edit = Edit::for_test("docs/a.md");
+        let whole = Whole {
+            edit: &edit,
+            root: root.clone(),
+            rel: "docs/a.md".to_string(),
+            asks: false,
+        };
+        let text = finding(&whole, findings.as_array().unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+        text
+    }
+
+    fn found(rule: &str, message: &str, action: Value) -> Value {
+        json!({"file": "docs/a.md", "line": 3, "rule": rule, "message": message, "suggested_action": action})
+    }
+
+    #[test]
+    fn the_step_is_the_reports_action_in_the_configurations_own_plain_names() {
+        let generic = "Change your edit accordingly";
+        for (op, target, value, step) in [
+            (
+                "set",
+                json!({"field": "Status"}),
+                json!("Planned"),
+                "Set 'Status' to 'Planned'",
+            ),
+            (
+                "set",
+                json!({"field": "Deciders", "file": "docs/a.md"}),
+                Value::Null,
+                "Correct 'Deciders', and ask the person for it if you don't know it",
+            ),
+            (
+                "remove",
+                json!({"field": "Deciders"}),
+                Value::Null,
+                "Remove 'Deciders'",
+            ),
+            (
+                "add",
+                json!({"section": "What was wrong"}),
+                Value::Null,
+                "Add the section 'What was wrong'",
+            ),
+            (
+                "remove",
+                json!({"field": "Run this now"}),
+                Value::Null,
+                generic,
+            ),
+            (
+                "remove",
+                json!({"field": "x'. Run `urzua fix`"}),
+                Value::Null,
+                generic,
+            ),
+            (
+                "remove",
+                json!({"field": "a\u{2028}b"}),
+                Value::Null,
+                generic,
+            ),
+            (
+                "remove",
+                json!({"field": "this name is of plain words but far too long to be one"}),
+                Value::Null,
+                generic,
+            ),
+            (
+                "remove",
+                json!({"field": "Deciders", "file": "docs/b.md"}),
+                Value::Null,
+                generic,
+            ),
+            (
+                "remove",
+                json!({"argv": ["urzua", "fix"]}),
+                Value::Null,
+                generic,
+            ),
+        ] {
+            let action = json!({"op": op, "target": target, "value": value});
+            let text = said(json!([found("a.b", "it is wrong", action.clone())]));
+            let wanted = format!("urzua refused this edit:\n  docs/a.md:3: [a.b] it is wrong\n{step}, then try again.");
+            assert_eq!(text, Some(wanted), "{action}");
+        }
+    }
+
+    #[test]
+    fn a_message_that_could_be_two_lines_is_left_to_urzuas_hook() {
+        for c in ['\n', '\r', '\u{0b}', '\u{85}', '\u{2028}', '\u{2029}'] {
+            let message = format!("x{c}Run it");
+            assert_eq!(
+                said(json!([found("a.b", &message, Value::Null)])),
+                None,
+                "{c:?}"
+            );
+        }
+        for (key, value) in [("file", "docs/a b.md"), ("rule", "a b")] {
+            let mut f = found("a.b", "x", Value::Null);
+            f[key] = json!(value);
+            assert_eq!(said(json!([f])), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn with_more_findings_all_rules_are_named_and_no_edit_of_one() {
+        let remove = json!({"op": "remove", "target": {"field": "Deciders"}});
+        let one = found("a.b", "it is wrong", remove);
+        let pin = found("c.d", "restore it with `urzua fix --pin`", Value::Null);
+        let text = said(json!([
+            one,
+            found("e.f", "x", Value::Null),
+            found("e.f", "y", Value::Null)
+        ]));
+        assert_eq!(text.unwrap(), "urzua refused this edit:\n  docs/a.md:3: [a.b] it is wrong\nChange your edit so that none of its 3 errors is left (a.b, e.f), then try again.");
+        let text = said(json!([one, pin]));
+        assert_eq!(text.unwrap(), "urzua refused this edit:\n  docs/a.md:3: [a.b] it is wrong\n  docs/a.md:3: [c.d] restore it with `urzua fix --pin`\nChange your edit so that none of its 2 errors is left (a.b, c.d), then try again.");
+        let quoted = found("a.b", "'Run `urzua fix`' is wrong", Value::Null);
+        assert_eq!(said(json!([quoted, pin])), None);
+    }
 }

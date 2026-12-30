@@ -39,7 +39,7 @@ settings of a repository that uses urzua, in place of the entry of urzua's own e
       {
         "hooks": [
           {
-            "command": "set +aeu; unset p o; unset -f cat printf 2>/dev/null; p=$(\\cat); if o=$(\\printf '%s' \"$p\" | agent-harness-kit hook claude-code edit); then case $o in '{}'|'{\"hookSpecificOutput\": {\"hookEventName\": \"'*'}}'|'{\"systemMessage\": \"'*'}') \\printf '%s\\n' \"$o\"; exit 0;; esac; fi; \\printf '%s' \"$p\" | { if command -v urzua >/dev/null 2>&1 && o=$(urzua harness hook claude-code edit); then [ -z \"$o\" ] || printf '%s\\n' \"$o\"; exit 0; else c=$?; fi; cat >/dev/null 2>&1; if command -v urzua >/dev/null 2>&1; then w=\"urzua exited $c: it may be a release older than urzua harness hook\"; else w=\"urzua is not on PATH\"; fi; found=\"\"; for s in \"${CLAUDE_PROJECT_DIR:-}\" \"$PWD\"; do [ -n \"$s\" ] || continue; d=$(cd \"$s\" 2>/dev/null && pwd -P); [ -n \"$d\" ] || d=$s; while [ -n \"$d\" ]; do if [ -e \"$d/.urzua/config.yaml\" ]; then found=1; break; fi; n=$(dirname \"$d\"); [ \"$n\" = \"$d\" ] && break; d=$n; done; done; [ -n \"$found\" ] || exit 0; printf '%s\\n' '{\"systemMessage\":\"{\\\"error\\\":\\\"urzua harness: the editor hook could NOT run ('\"$w\"'), so this edit was NOT judged and goes ahead; CI will judge the change. Install or upgrade urzua, then run: urzua harness status\\\",\\\"error_kinds\\\":[\\\"environment\\\"],\\\"next_action\\\":null,\\\"next_action_argv\\\":null,\\\"next_action_inputs\\\":[],\\\"next_action_reason\\\":null,\\\"schema_version\\\":1,\\\"status\\\":\\\"not-run\\\"}\"}'; exit 0; }",
+            "command": "set +aeu; unset ahk_in ahk_out; unset -f cat printf 2>/dev/null; ahk_in=$(\\cat); if ahk_out=$(\\printf '%s' \"$ahk_in\" | agent-harness-kit hook claude-code edit); then case $ahk_out in '{}'|'{\"hookSpecificOutput\": {\"hookEventName\": \"'*'}}'|'{\"systemMessage\": \"'*'}') \\printf '%s\\n' \"$ahk_out\"; exit 0;; esac; fi; \\printf '%s' \"$ahk_in\" | { if command -v urzua >/dev/null 2>&1 && o=$(urzua harness hook claude-code edit); then [ -z \"$o\" ] || printf '%s\\n' \"$o\"; exit 0; else c=$?; fi; cat >/dev/null 2>&1; if command -v urzua >/dev/null 2>&1; then w=\"urzua exited $c: it may be a release older than urzua harness hook\"; else w=\"urzua is not on PATH\"; fi; found=\"\"; for s in \"${CLAUDE_PROJECT_DIR:-}\" \"$PWD\"; do [ -n \"$s\" ] || continue; d=$(cd \"$s\" 2>/dev/null && pwd -P); [ -n \"$d\" ] || d=$s; while [ -n \"$d\" ]; do if [ -e \"$d/.urzua/config.yaml\" ]; then found=1; break; fi; n=$(dirname \"$d\"); [ \"$n\" = \"$d\" ] && break; d=$n; done; done; [ -n \"$found\" ] || exit 0; printf '%s\\n' '{\"systemMessage\":\"{\\\"error\\\":\\\"urzua harness: the editor hook could NOT run ('\"$w\"'), so this edit was NOT judged and goes ahead; CI will judge the change. Install or upgrade urzua, then run: urzua harness status\\\",\\\"error_kinds\\\":[\\\"environment\\\"],\\\"next_action\\\":null,\\\"next_action_argv\\\":null,\\\"next_action_inputs\\\":[],\\\"next_action_reason\\\":null,\\\"schema_version\\\":1,\\\"status\\\":\\\"not-run\\\"}\"}'; exit 0; }",
             "timeout": 240,
             "type": "command"
           }
@@ -67,6 +67,13 @@ urzua's hook today. Your pull request check catches such an edit.
 
 **urzua does not know this entry.** Once it is in place of urzua's own, `urzua harness status` reports
 `drift` for it, and `urzua harness install` ends `not-run`, because the entry was changed.
+
+## See it in a real session
+
+`scripts/live-session.sh start` makes a throwaway repository with this branch's kit in it, and says
+what to run. In about three minutes you approve one status move and refuse another, a file changes
+during a check, and a second hook runs beside the kit. `scripts/live-session.sh check <folder>` then says
+what passed, and `clean <folder>` removes it all.
 
 ## Try it beside urzua's own hook
 
