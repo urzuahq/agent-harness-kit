@@ -30,7 +30,8 @@ cargo install --locked --git https://github.com/urzuahq/agent-harness-kit agent-
 ```
 
 To let the kit decide, put what `agent-harness-kit settings claude-code` prints into the Claude Code
-settings of a repository that uses urzua, in place of the entry of urzua's own edit hook:
+settings of a repository that uses urzua. The `PreToolUse` entry replaces the one of urzua's own edit
+hook. The `SessionStart` entry goes beside urzua's own, which stays:
 
 ```json
 {
@@ -39,12 +40,24 @@ settings of a repository that uses urzua, in place of the entry of urzua's own e
       {
         "hooks": [
           {
-            "command": "set +aeu; unset ahk_in ahk_out; unset -f cat printf 2>/dev/null; ahk_in=$(\\cat); if ahk_out=$(\\printf '%s' \"$ahk_in\" | agent-harness-kit hook claude-code edit); then case $ahk_out in '{}'|'{\"hookSpecificOutput\": {\"hookEventName\": \"'*'}}'|'{\"systemMessage\": \"'*'}') \\printf '%s\\n' \"$ahk_out\"; exit 0;; esac; fi; \\printf '%s' \"$ahk_in\" | { if command -v urzua >/dev/null 2>&1 && o=$(urzua harness hook claude-code edit); then [ -z \"$o\" ] || printf '%s\\n' \"$o\"; exit 0; else c=$?; fi; cat >/dev/null 2>&1; if command -v urzua >/dev/null 2>&1; then w=\"urzua exited $c: it may be a release older than urzua harness hook\"; else w=\"urzua is not on PATH\"; fi; found=\"\"; for s in \"${CLAUDE_PROJECT_DIR:-}\" \"$PWD\"; do [ -n \"$s\" ] || continue; d=$(cd \"$s\" 2>/dev/null && pwd -P); [ -n \"$d\" ] || d=$s; while [ -n \"$d\" ]; do if [ -e \"$d/.urzua/config.yaml\" ]; then found=1; break; fi; n=$(dirname \"$d\"); [ \"$n\" = \"$d\" ] && break; d=$n; done; done; [ -n \"$found\" ] || exit 0; printf '%s\\n' '{\"systemMessage\":\"{\\\"error\\\":\\\"urzua harness: the editor hook could NOT run ('\"$w\"'), so this edit was NOT judged and goes ahead; CI will judge the change. Install or upgrade urzua, then run: urzua harness status\\\",\\\"error_kinds\\\":[\\\"environment\\\"],\\\"next_action\\\":null,\\\"next_action_argv\\\":null,\\\"next_action_inputs\\\":[],\\\"next_action_reason\\\":null,\\\"schema_version\\\":1,\\\"status\\\":\\\"not-run\\\"}\"}'; exit 0; }",
+            "command": "set +aeu; unset ahk_in ahk_out; unset -f cat printf sleep kill 2>/dev/null; ahk_in=$(\\cat); if ahk_out=$(\\printf '%s' \"$ahk_in\" | { agent-harness-kit hook claude-code edit <&3 & set -- $!; (ahk_n=0; while sleep 1 && kill -0 $1; do ahk_n=$((ahk_n+1)); [ $ahk_n -lt 110 ] || kill -9 $1; done) </dev/null >/dev/null 2>&1 3<&- & wait $1; exit; } 3<&0); then case $ahk_out in '{}'|'{\"hookSpecificOutput\": {\"hookEventName\": \"'*'}}'|'{\"systemMessage\": \"'*'}') \\printf '%s\\n' \"$ahk_out\"; exit 0;; esac; fi; \\printf '%s' \"$ahk_in\" | { if command -v urzua >/dev/null 2>&1 && o=$(urzua harness hook claude-code edit); then [ -z \"$o\" ] || printf '%s\\n' \"$o\"; exit 0; else c=$?; fi; cat >/dev/null 2>&1; if command -v urzua >/dev/null 2>&1; then w=\"urzua exited $c: it may be a release older than urzua harness hook\"; else w=\"urzua is not on PATH\"; fi; found=\"\"; for s in \"${CLAUDE_PROJECT_DIR:-}\" \"$PWD\"; do [ -n \"$s\" ] || continue; d=$(cd \"$s\" 2>/dev/null && pwd -P); [ -n \"$d\" ] || d=$s; while [ -n \"$d\" ]; do if [ -e \"$d/.urzua/config.yaml\" ]; then found=1; break; fi; n=$(dirname \"$d\"); [ \"$n\" = \"$d\" ] && break; d=$n; done; done; [ -n \"$found\" ] || exit 0; printf '%s\\n' '{\"systemMessage\":\"{\\\"error\\\":\\\"urzua harness: the editor hook could NOT run ('\"$w\"'), so this edit was NOT judged and goes ahead; CI will judge the change. Install or upgrade urzua, then run: urzua harness status\\\",\\\"error_kinds\\\":[\\\"environment\\\"],\\\"next_action\\\":null,\\\"next_action_argv\\\":null,\\\"next_action_inputs\\\":[],\\\"next_action_reason\\\":null,\\\"schema_version\\\":1,\\\"status\\\":\\\"not-run\\\"}\"}'; exit 0; }",
             "timeout": 240,
             "type": "command"
           }
         ],
         "matcher": "Write|Edit|MultiEdit|NotebookEdit|mcp__.*"
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "command": "if ahk_out=$(\\printf '{\"tool_name\":\"none\"}' | AGENT_HARNESS_KIT_LOG= agent-harness-kit hook claude-code edit 2>/dev/null) && [ \"$ahk_out\" = '{}' ]; then :; else \\printf '%s\\n' '{\"systemMessage\":\"agent-harness-kit does not work here, so urzua\\u0027s hook, if it is installed, decides on each edit instead. To see why, run: agent-harness-kit --version\"}'; fi",
+            "timeout": 10,
+            "type": "command"
+          }
+        ],
+        "matcher": "startup|resume"
       }
     ]
   }
@@ -54,8 +67,14 @@ settings of a repository that uses urzua, in place of the entry of urzua's own e
 **Use the whole entry, not the bare command.** Claude Code lets an edit through when its hook fails.
 The entry therefore runs the kit in a shell. When the kit is missing, crashes, is killed, exits with
 an error or prints something that does not begin and end like its answers, `urzua harness hook
-claude-code edit` decides on the same edit. When urzua is missing too, the entry says so as urzua's own
-does. The entry looks at the two ends of the answer and does not parse it as JSON.
+claude-code edit` decides on the same edit. A kit that hangs is stopped after 110 seconds, shortly after
+it should have given up by itself, and then urzua's hook decides too. When urzua is missing as well, the
+entry says so as urzua's own does. The entry looks at the two ends of the answer and does not parse it
+as JSON.
+
+**The second entry tells you when the kit does not work.** At the start of a session it gives the kit a
+call that edits nothing, and shows you one line when the kit does not answer. The edits themselves stay
+quiet, also when a kit that passed this call fails or hangs on them.
 
 The timeout is twice your `harness.limits.hook_timeout_seconds` (120 unless set), so that urzua's hook
 still has its whole time after a kit that failed late. **Run the command in your repository, and again
@@ -65,7 +84,11 @@ command prints a `not-run` report and exits 2.
 **Claude Code lets the edit through when it stops the hook at the entry's timeout**, as it does with
 urzua's hook today. Your pull request check catches such an edit.
 
-**urzua does not know this entry.** Once it is in place of urzua's own, `urzua harness status` reports
+**A file can change between the check and the write.** Claude Code then puts the checked edit on top of
+the change that nobody checked. No hook before the write can prevent that; your pull request check judges
+the result.
+
+**urzua does not know the edit's entry.** Once it is in place of urzua's own, `urzua harness status` reports
 `drift` for it, and `urzua harness install` ends `not-run`, because the entry was changed.
 
 ## See it in a real session
@@ -156,6 +179,9 @@ can name the file and quote values from the edit, such as a status or a title. T
 neither.
 
 ## Work on it
+
+`scripts/replay/replay.py <folder with clones>` replays the history of urzuahq's repositories through the
+kit and urzua's hook. [The evidence of 2026-12-30](docs/evidence/replay-2026-12-30.md) says what it gave.
 
 `cargo test` needs a released urzua on `PATH`, or named in `KIT_TEST_URZUA`. CI uses the one in
 `ci/urzua.pin`. The behaviour is specified in

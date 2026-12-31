@@ -92,13 +92,19 @@ pub fn urzua() -> Command {
     c
 }
 
-/// Writes a shell script and makes it executable.
+/// Writes a shell script and makes it executable. Another process writes it: a file
+/// this one had open for writing could still be open in a child another test thread
+/// starts, and a shell that finds it busy goes on to the next `urzua` on `PATH`.
 pub fn executable(file: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let tmp = file.with_extension("part");
-    std::fs::write(&tmp, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::rename(&tmp, file).unwrap();
+    let written = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" >\"$2\" && chmod 755 \"$2\" && mv -f \"$2\" \"$3\"",
+        ])
+        .args(["sh", &format!("#!/bin/sh\n{body}\n")])
+        .args([&file.with_extension("part"), file])
+        .status();
+    assert!(written.unwrap().success(), "{}", file.display());
 }
 
 /// A directory holding a `gh` that prints `login`, for a test that needs a

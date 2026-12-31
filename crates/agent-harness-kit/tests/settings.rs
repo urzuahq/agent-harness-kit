@@ -59,6 +59,9 @@ fn the_readme_shows_the_settings_the_command_prints() {
 #[test]
 fn the_timeout_is_twice_the_time_the_configuration_gives_the_hook() {
     assert_eq!(entry(&printed())["timeout"], 240);
+    assert!(entry(&printed())["command"]
+        .to_string()
+        .contains("-lt 110 "));
     let bench = Bench::new();
     let config = CONFIG.replace(
         "  guardrails:",
@@ -72,6 +75,7 @@ fn the_timeout_is_twice_the_time_the_configuration_gives_the_hook() {
         .unwrap();
     let out = String::from_utf8(out.stdout).unwrap();
     assert_eq!(entry(&out)["timeout"], 600);
+    assert!(entry(&out)["command"].to_string().contains("-lt 290 "));
     let refused = |path: Option<&str>, why: &str| {
         let mut c = common::kit();
         c.args(["settings", "claude-code"])
@@ -243,6 +247,10 @@ fn a_kit_that_gives_no_answer_leaves_the_edit_to_urzuas_hook() {
             let alone = bench.run(&shell, installed, &payload);
             assert_eq!(decision(&alone), wanted, "{alone}");
             for (name, mode, body) in FAILURES {
+                // macOS has no limit on a process's memory to crash it with.
+                if body.contains("ulimit") && !cfg!(target_os = "linux") {
+                    continue;
+                }
                 let _ = std::fs::remove_file(&kit);
                 if mode != 0 {
                     let real = env!("CARGO_BIN_EXE_agent-harness-kit");
@@ -253,6 +261,121 @@ fn a_kit_that_gives_no_answer_leaves_the_edit_to_urzuas_hook() {
                 let said = bench.run(&shell, &command, &payload);
                 assert_eq!(said, alone, "{name}, {wanted}, {shell:?}");
             }
+        }
+    }
+}
+
+/// Whether the process in `file` ends soon.
+fn ended(file: &std::path::Path) -> bool {
+    let pid = std::fs::read_to_string(file).unwrap();
+    (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let alive = Command::new("kill").args(["-0", pid.trim()]).output();
+        !alive.unwrap().status.success()
+    })
+}
+
+#[test]
+fn a_kit_that_hangs_is_stopped_and_nothing_is_left_running() {
+    let command = entry(&printed())["command"].as_str().unwrap().to_string();
+    let short = command.replace("-lt 110 ", "-lt 2 ");
+    assert_ne!(command, short);
+    let installed = include_str!("../src/harness/hook/installed-hook.sh");
+    let bench = Bench::new();
+    let (kit, slept) = (bench.root.join("kit-pid"), bench.root.join("sleep-pid"));
+    let note = |file: &std::path::Path| format!("echo $$ >'{}'", file.display());
+    common::executable(
+        &bench.root.join("kit/sleep"),
+        &format!("{}\nexec /bin/sleep \"$@\"", note(&slept)),
+    );
+    let stuck = "trap '' HUP INT TERM; exec /bin/sleep 600";
+    let real = env!("CARGO_BIN_EXE_agent-harness-kit");
+    let hangs = [
+        ("a kit that ignores signals", stuck.to_string()),
+        ("half an answer", format!("printf '{{\"hookSpec'; {stuck}")),
+        (
+            "a whole answer",
+            format!("cat >/dev/null; echo '{{}}'; {stuck}"),
+        ),
+    ];
+    for shell in shells() {
+        for ((name, body), (wanted, payload)) in hangs.iter().zip(bench.edits()) {
+            let body = format!("{}\n{body}", note(&kit));
+            common::executable(&bench.root.join("kit/agent-harness-kit"), &body);
+            let started = std::time::Instant::now();
+            let said = bench.run(&shell, &short, &payload);
+            let took = started.elapsed().as_secs();
+            let case = format!("{name}, {wanted}, {shell:?}, {took} s");
+            assert_eq!(said, bench.run(&shell, installed, &payload), "{case}");
+            assert!((2..10).contains(&took), "{case}");
+            assert!(ended(&kit) && ended(&slept), "{case}");
+        }
+        let body = format!("exec '{real}' \"$@\"");
+        common::executable(&bench.root.join("kit/agent-harness-kit"), &body);
+        for (wanted, payload) in bench.edits() {
+            let _ = std::fs::remove_file(&slept);
+            let said = bench.run(&shell, &command, &payload);
+            assert_eq!(decision(&said), wanted, "{shell:?}");
+            assert!(!slept.exists() || ended(&slept), "{wanted}, {shell:?}");
+        }
+    }
+}
+
+#[test]
+fn a_function_named_kill_or_sleep_changes_nothing_about_the_watcher() {
+    let command = entry(&printed())["command"].as_str().unwrap().to_string();
+    let short = command.replace("-lt 110 ", "-lt 2 ");
+    let bench = Bench::new();
+    let kit = bench.root.join("kit/agent-harness-kit");
+    let [(_, allowed), _, (_, refused)] = bench.edits();
+    for shell in shells() {
+        let with = |name: &str, command: &str, payload: &Value| {
+            let mut c = Command::new(&shell);
+            c.env(format!("BASH_FUNC_{name}%%"), "() { :; }");
+            bench.run_in(c, command, payload)
+        };
+        common::executable(&kit, "trap '' HUP INT TERM; exec /bin/sleep 20");
+        let started = std::time::Instant::now();
+        let said = with("kill", &short, &refused);
+        assert_eq!(decision(&said), "deny", "{shell:?}");
+        assert!(started.elapsed().as_secs() < 10, "{shell:?}: not stopped");
+        let real = env!("CARGO_BIN_EXE_agent-harness-kit");
+        common::executable(&kit, &format!("/bin/sleep 1; exec '{real}' \"$@\""));
+        // Only the kit says `{}`; urzua's hook says nothing.
+        assert_eq!(with("sleep", &command, &allowed), "{}\n", "{shell:?}");
+    }
+}
+
+#[test]
+fn a_session_starts_with_one_line_only_when_the_kit_does_not_work() {
+    let settings: Value = serde_json::from_str(&printed()).unwrap();
+    let start = &settings["hooks"]["SessionStart"][0];
+    assert_eq!(start["matcher"], "startup|resume");
+    let command = start["hooks"][0]["command"].as_str().unwrap();
+    let bench = Bench::new();
+    let kit = bench.root.join("kit/agent-harness-kit");
+    let event = json!({"hook_event_name": "SessionStart", "source": "startup"});
+    for shell in shells() {
+        let _ = std::fs::remove_file(&kit);
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_agent-harness-kit"), &kit).unwrap();
+        assert_eq!(bench.run(&shell, command, &event), "", "{shell:?}");
+        for (name, mode, body) in FAILURES {
+            let _ = std::fs::remove_file(&kit);
+            // The two that do not fail on a call that edits nothing, or not on macOS.
+            if name.contains("killed") || body.contains("ulimit") {
+                continue;
+            }
+            if mode != 0 {
+                common::executable(&kit, body);
+                std::fs::set_permissions(&kit, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let said = bench.run(&shell, command, &event);
+            let said: Value = serde_json::from_str(&said).unwrap();
+            let line = said["systemMessage"].as_str().unwrap();
+            assert!(
+                line.starts_with("agent-harness-kit does not work here, so urzua's hook, if"),
+                "{name}: {line}"
+            );
         }
     }
 }

@@ -1,7 +1,7 @@
 ---
 Status: Draft
 Date: 2026-12-30
-Version: '0.8'
+Version: '0.11'
 ---
 # 1. The edit hook and its routes
 
@@ -98,11 +98,24 @@ command reports it. The command is POSIX sh, writes no file and needs no `timeou
 It first undoes what a user's environment can change: `allexport`, `errexit` and `nounset`, exported
 variables with its two names (`ahk_in`, `ahk_out`; either would put the payload into the environment of
 the kit and of urzua, and Linux starts no program with a variable of 128 KB or more), and functions named
-`cat` or `printf`. An alias of those two is not used for the payload.
+`cat`, `printf`, `sleep` or `kill`. An alias of the first two is not used for the payload.
 
 What still opens this entry and not urzua's own: a function named `set` or `unset` that prints or exits,
 and a startup file that makes `ahk_in` or `ahk_out` read-only. What opens both: a startup file that
 prints or exits, functions of the other commands, and an alias of `printf` in a startup file.
+
+**A kit that hangs** is killed 10 seconds before the end of the hook's time (after 110 seconds unless the
+configuration sets more), 5 seconds after its own deadline, and urzua's hook then decides with its whole
+time left. The kit runs in the background; a watcher beside it looks once a second whether it still runs.
+The watcher ends by itself within a second of the kit. It is not stopped by a signal: a shell that gets
+one while it starts `sleep` can die and leave the `sleep` behind.
+
+**A kit that does not work is told to the person** by a second entry, for `SessionStart` (`startup` and
+`resume`): it gives the kit a call that edits nothing and prints one line unless the kit exits 0 and
+answers `{}`. A kit that hangs on this call holds the start up for the entry's 10 seconds, and then the
+host stops the entry and no line is shown. The
+edit's entry stays silent when it falls back, so that a missing kit is one line for a session and not one
+for each edit, and urzua's answer goes to the host unchanged.
 
 The entry's timeout is twice `hook_timeout_seconds`, so that urzua's hook has its whole time after a kit
 that failed at the end of its own. It is fixed when it is printed, so the command must run in the
@@ -246,6 +259,19 @@ Outside the kit's reach, and the same for urzua's hook today: the host lets an e
 stops the hook at its own timeout, or when the shell of the entry itself is killed. The pull request
 check catches such an edit. The timeout in the settings must be no shorter than the entry says.
 
+What is left of a kit that hangs: an urzua it had started is not stopped with it, since the kit runs it
+in a process group of its own. The watcher knows the kit by its process id only and looks once a second,
+so where a kit has ended and another process gets its id before the next look, that process would be
+watched, and killed at the end of the time.
+
+A kit that answers the call at the start of a session and fails only on real edits, or that hangs, is
+reported to nobody: urzua's hook decides, and the edit's entry says nothing. The kit's log, where it is
+on, then has no line for the edit.
+
+Also the same for both: a file that changes between the check and the write. Claude Code (2.1.341 and 2.1.358) applies
+the checked edit to the file as it is by then, so what it leaves holds a change that no hook judged. No
+hook that runs before the write can prevent it. The pull request check judges the result.
+
 ## 10. What shows it
 
 - The tests of urzua's own suite that run the edit hook and need nothing from inside urzua, with
@@ -258,8 +284,9 @@ check catches such an edit. The timeout in the settings must be no shorter than 
   and fails under a floor, on any difference but the wording of a refusal, and on a refusal whose short
   text, held against the fields of urzua's verdict, lost a message or a rule or says a command itself.
 - `tests/settings.rs`: the settings entry in every shell the machine has, with a kit that is missing,
-  may not run, crashes, is killed, exits with an error or prints no answer, beside urzua's hook alone;
-  and with a payload of 200,000 characters in environments that would change the shell.
+  may not run, crashes, is killed, hangs, exits with an error or prints no answer, beside urzua's
+  hook alone; and with a payload of 200,000 characters in environments that would change the shell.
+- `.github/workflows/macos.yml`: the tests on macOS, for pull requests that touch the kit and each night.
 - `docs/evidence/replay-2026-12-30.md`: the replay of the history of urzuahq's repositories.
 
 > **Revision log**
@@ -274,3 +301,6 @@ check catches such an edit. The timeout in the settings must be no shorter than 
 > | 2026-12-30 | 0.6 | After the replay of 2026-12-30: a settings entry in which urzua's hook decides when the kit gives no answer, the `settings` command that prints it, and `{}` for an answer with nothing to say; a refusal keeps the whole cause and urzua's next step, with its command; what the host's own timeout does is stated. |
 > | 2026-12-30 | 0.7 | After the review of 0.6: the entry undoes what the environment can change, and looks closer at the answer; `settings` refuses where the timeout is not known; a refusal shows urzua's message whole and splits no text, names the other rules, and leaves a path that could read as more than a name to urzua's hook. |
 > | 2026-12-30 | 0.8 | After the second review: urzua's finding stands on its own line and the kit's step below it; more than one message that may hold a command goes to urzua's hook; with several findings no single edit is named; names in a step are short and plain; the entry's variables have names of their own. |
+> | 2026-12-30 | 0.9 | Names three limits: a file that changes between the check and the write, a kit that hangs, and a missing kit that nobody is told of. |
+> | 2026-12-30 | 0.10 | The entry stops a kit that hangs, and an entry for the start of a session tells the person of a kit that does not work; the tests also run on macOS; the replay's program is in `scripts/replay`. |
+> | 2026-12-30 | 0.11 | After the review of 0.10: functions named `sleep` or `kill` are undone too; the line at the start of a session also comes for a failed exit and no longer says that urzua's hook surely decides; names what a hang costs there and that the watcher knows a process id only. |
