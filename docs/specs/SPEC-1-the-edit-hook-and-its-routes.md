@@ -1,11 +1,11 @@
 ---
 Status: Draft
-Date: 2026-12-30
-Version: '0.11'
+Date: 2026-12-31
+Version: '0.12'
 ---
 # 1. The edit hook and its routes
 
-What version 0.2 does. It starts from urzua's `SPEC-24` (the harness request, verdict and adapter
+What version 0.3 does. It starts from urzua's `SPEC-24` (the harness request, verdict and adapter
 layout) and covers only the hook that runs before an edit. The other parts of `SPEC-24` still
 describe urzua's own harness.
 
@@ -259,7 +259,8 @@ Outside the kit's reach, and the same for urzua's hook today: the host lets an e
 stops the hook at its own timeout, or when the shell of the entry itself is killed. The pull request
 check catches such an edit. The timeout in the settings must be no shorter than the entry says.
 
-What is left of a kit that hangs: an urzua it had started is not stopped with it, since the kit runs it
+What is left of a kit that hangs: a process that keeps the kit's stdout open would hold the entry until the
+host's timeout; the kit starts none, since each process it runs has pipes of its own. An urzua it had started is not stopped with it, since the kit runs it
 in a process group of its own. The watcher knows the kit by its process id only and looks once a second,
 so where a kit has ended and another process gets its id before the next look, that process would be
 watched, and killed at the end of the time.
@@ -304,3 +305,4 @@ hook that runs before the write can prevent it. The pull request check judges th
 > | 2026-12-30 | 0.9 | Names three limits: a file that changes between the check and the write, a kit that hangs, and a missing kit that nobody is told of. |
 > | 2026-12-30 | 0.10 | The entry stops a kit that hangs, and an entry for the start of a session tells the person of a kit that does not work; the tests also run on macOS; the replay's program is in `scripts/replay`. |
 > | 2026-12-30 | 0.11 | After the review of 0.10: functions named `sleep` or `kill` are undone too; the line at the start of a session also comes for a failed exit and no longer says that urzua's hook surely decides; names what a hang costs there and that the watcher knows a process id only. |
+> | 2026-12-31 | 0.12 | Version 0.3.0. Names a limit from the review of 0.11: a process that keeps the kit's stdout open. |
