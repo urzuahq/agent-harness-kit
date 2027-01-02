@@ -1020,3 +1020,23 @@ fn a_write_through_a_link_is_refused_as_urzuas_own_hook_refuses_it() {
     let (out, line) = repo.hook(&repo.write("plain.txt", "x\n"));
     assert_eq!(line["decision"], "allow", "{line} {out}");
 }
+
+#[test]
+fn a_replace_all_on_a_protected_file_is_judged_by_its_text() {
+    let repo = Repo::plain();
+    std::fs::create_dir_all(repo.dir().join(".claude")).unwrap();
+    let file = repo.dir().join(".claude/settings.json");
+    std::fs::write(&file, "{\"a\": \"a\"}\n").unwrap();
+    let all = json!({"old_string": "a", "new_string": "b", "replace_all": true});
+    let one = json!({"old_string": "{", "new_string": "{ "});
+    let edit =
+        json!({"file_path": file, "old_string": "a", "new_string": "b", "replace_all": true});
+    for (tool, input) in [
+        ("Edit", edit),
+        ("MultiEdit", json!({"file_path": file, "edits": [one, all]})),
+    ] {
+        let (out, line) = repo.hook(&repo.call(tool, input));
+        refusal(&out);
+        assert_eq!(line["route"], "judge", "{tool}: {line}");
+    }
+}
