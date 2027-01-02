@@ -1,0 +1,19 @@
+schema_version: 1
+
+risk:
+  classes:
+    - { name: standard, approvals: 0 }
+    - { name: protected, approvals: 1, author_counts: false }
+  default: standard
+  # garita protects every workflow unless told otherwise; only the releasing ones stay protected here.
+  release_builtin: [".github/workflows/**"]
+  # What could switch the checks off, or publish something that can't be recalled.
+  protected:
+    - ".github/workflows/*release*"
+    - ".github/workflows/*publish*"
+    - ".github/workflows/*deploy*"
+    - ".github/CODEOWNERS"
+    - "CODEOWNERS"
+    - "docs/CODEOWNERS"
+    - ".garita/config.yaml"
+    - ".urzua/config.yaml"
