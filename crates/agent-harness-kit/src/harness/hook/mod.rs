@@ -401,6 +401,9 @@ impl Whole<'_> {
                 show(message)
             })
         };
+        if quotes_hidden(verdict) {
+            return Err("a finding quotes a line break or an invisible character");
+        }
         match text("verdict") {
             "ask" => claude_code::ask(self.edit, text("message"), text("content"))
                 .map_err(|_| "the edit cannot carry its receipt"),
@@ -413,16 +416,29 @@ impl Whole<'_> {
                     .ok_or("the refusal is one the kit has no words for")
             }
             "allow" | "allow-with-warnings" if verdict["agent"].is_string() => {
-                if text("person").is_empty() {
-                    said(text("agent"), claude_code::context)
-                } else {
-                    said(text("agent"), claude_code::note)
+                let (agent, person) = (text("agent"), !text("person").is_empty());
+                if self.is_pass_line(agent, text("path")) {
+                    return Ok(claude_code::pass(agent, person));
+                }
+                match person {
+                    true => said(agent, claude_code::note),
+                    false => said(agent, claude_code::context),
                 }
             }
             "allow" | "not-governed" => Ok(String::new()),
             "allow-unjudged" | "allow-with-warnings" => said(text("message"), claude_code::note),
             _ => Err("the verdict is one the kit does not know"),
         }
+    }
+
+    /// Whether `said` is urzua's pass line alone and `path`, which it names, is the
+    /// one the agent sent, not one a link led to.
+    fn is_pass_line(&self, said: &str, path: &str) -> bool {
+        let rest = said.strip_prefix(&format!("urzua: {path}"));
+        !path.is_empty()
+            && Path::new(&self.edit.path).ends_with(path)
+            && !said.contains('\n')
+            && rest.is_some_and(|r| r.starts_with([' ', ':']))
     }
 
     /// Whether urzua's own hook would answer this refusal with a question for
@@ -436,4 +452,14 @@ impl Whole<'_> {
                 .as_ref()
                 .is_some_and(|a| a.why_not.is_some() && a.question)
     }
+}
+
+/// Whether a finding repeats a character that could pass for the report's own line
+/// break, or that nobody sees. `judge` gives it as it is; urzua's hook marks it.
+fn quotes_hidden(verdict: &Value) -> bool {
+    let found = verdict["findings"].as_array().into_iter().flatten();
+    found
+        .flat_map(|f| [&f["message"], &f["file"]])
+        .filter_map(Value::as_str)
+        .any(|t| t.contains(claude_code::hidden))
 }
