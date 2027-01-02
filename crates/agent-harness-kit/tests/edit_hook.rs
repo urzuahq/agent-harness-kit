@@ -979,3 +979,64 @@ fn a_value_that_holds_a_line_break_or_an_invisible_character_is_shown_by_urzuas_
         }
     }
 }
+
+/// The kit gives `urzua judge` the path as written and relies on it to judge the
+/// file a link reaches too.
+#[test]
+fn a_write_through_a_link_is_refused_as_urzuas_own_hook_refuses_it() {
+    let repo = Repo::plain();
+    std::fs::create_dir_all(repo.dir().join(".claude")).unwrap();
+    std::fs::write(repo.dir().join(".claude/settings.json"), "{}\n").unwrap();
+    let absolute = repo.dir().join(".claude/settings.json");
+    for (link, to) in [
+        ("file", Path::new(".claude/settings.json")),
+        ("folder", Path::new(".claude")),
+        ("chain", Path::new("file")),
+        ("absolute", &absolute),
+        ("missing", Path::new(".claude/new.json")),
+        ("record", Path::new(ADR)),
+        ("records", Path::new("docs/adr")),
+    ] {
+        std::os::unix::fs::symlink(to, repo.dir().join(link)).unwrap();
+    }
+    std::fs::hard_link(&absolute, repo.dir().join("hard")).unwrap();
+    let accepted = accepted();
+    for (path, content) in [
+        ("file", "{}\n"),
+        ("folder/settings.json", "{}\n"),
+        ("folder/not/there.json", "{}\n"),
+        ("chain", "{}\n"),
+        ("absolute", "{}\n"),
+        ("missing", "{}\n"),
+        ("hard", "{}\n"),
+        ("record", &accepted),
+        ("records/ADR-1-a.md", &accepted),
+        ("records/ADR-2-b.md", &accepted),
+    ] {
+        let payload = repo.write(path, content);
+        refusal(&repo.hook(&payload).0);
+        refusal(&repo.own_hook(&payload));
+    }
+    let (out, line) = repo.hook(&repo.write("plain.txt", "x\n"));
+    assert_eq!(line["decision"], "allow", "{line} {out}");
+}
+
+#[test]
+fn a_replace_all_on_a_protected_file_is_judged_by_its_text() {
+    let repo = Repo::plain();
+    std::fs::create_dir_all(repo.dir().join(".claude")).unwrap();
+    let file = repo.dir().join(".claude/settings.json");
+    std::fs::write(&file, "{\"a\": \"a\"}\n").unwrap();
+    let all = json!({"old_string": "a", "new_string": "b", "replace_all": true});
+    let one = json!({"old_string": "{", "new_string": "{ "});
+    let edit =
+        json!({"file_path": file, "old_string": "a", "new_string": "b", "replace_all": true});
+    for (tool, input) in [
+        ("Edit", edit),
+        ("MultiEdit", json!({"file_path": file, "edits": [one, all]})),
+    ] {
+        let (out, line) = repo.hook(&repo.call(tool, input));
+        refusal(&out);
+        assert_eq!(line["route"], "judge", "{tool}: {line}");
+    }
+}
